@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestGenerate(t *testing.T) {
@@ -94,11 +93,9 @@ dependencies:
 	})
 }
 
-func TestHybridProphetExport(t *testing.T) {
-	if os.Getenv("TEST_PROPHET") == "" {
-		t.Skip("requires Prophet")
-	}
-	// A rising error ratio stays below 0.1% historically but crosses it next month.
+func TestJointExport(t *testing.T) {
+	// Each child fails 4/10000 requests. Two failures overlap, so the
+	// measured union is 6/10000, versus ~8/10000 under independence.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start, _ := strconv.Atoi(r.FormValue("start"))
 		end, _ := strconv.Atoi(r.FormValue("end"))
@@ -108,29 +105,46 @@ func TestHybridProphetExport(t *testing.T) {
 			if i > start {
 				fmt.Fprint(w, ",")
 			}
-			value := 1000000
-			if strings.Contains(query, "5..") {
-				day := (i-1)/86400 - int(time.Now().Unix()/86400) + 120
-				value = 100 + 7*day
+			value := 10000
+			switch {
+			case strings.Contains(query, "union"):
+				value = 6
+			case strings.Contains(query, "failed"):
+				value = 4
+			case strings.Contains(query, "parent_errors"):
+				value = 6
 			}
 			fmt.Fprintf(w, `[%d,"%d"]`, i, value)
 		}
 		fmt.Fprint(w, `]}]}}`)
 	}))
 	defer server.Close()
-	var out, report bytes.Buffer
-	input := filepath.Join(t.TempDir(), "trend.yaml")
-	if err := os.WriteFile(input, []byte(`service: checkout
+	dir := t.TempDir()
+	const template = `service: %s
 slis:
   - name: availability
     events:
-      error_query: 'sum(rate(requests{code=~"5.."}[{{.window}}]))'
-      total_query: 'sum(rate(requests[{{.window}}]))'
-`), 0600); err != nil {
-		t.Fatal(err)
+      error_query: 'sum(rate(%s[{{.window}}]))'
+      total_query: 'sum(rate(total[{{.window}}]))'
+`
+	for _, name := range []string{"checkout", "payment", "inventory"} {
+		content := fmt.Sprintf(template, name, name+"_failed")
+		if name == "checkout" {
+			content = fmt.Sprintf(template, name, "parent_errors") + `    joint_error_query: 'sum(rate(union[{{.window}}]))'
+dependencies:
+  - {service: payment, type: hard, config: payment.yaml}
+  - {service: inventory, type: hard, config: inventory.yaml}
+`
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".yaml"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	err := run(context.Background(), []string{"generate", "--input", input, "--days", "120", "--prometheus-url", server.URL, "--forecast"}, &out, &report)
-	if err != nil || !strings.Contains(report.String(), "Hybrid: historical target 99.9%") || !strings.Contains(out.String(), "objective: 99.5\n") {
-		t.Fatalf("%v\n%s\n%s", err, report.String(), out.String())
+	for mode, want := range map[string]string{"independent": "99.5", "measured": "99.9"} {
+		var out, report bytes.Buffer
+		err := run(context.Background(), []string{"generate", "--input", filepath.Join(dir, "checkout.yaml"), "--days", "60", "--prometheus-url", server.URL, "--dependency-mode", mode}, &out, &report)
+		if err != nil || !strings.Contains(out.String(), "objective: "+want+"\n") || strings.Contains(out.String(), "union") || !strings.Contains(out.String(), "parent_errors") {
+			t.Fatalf("%s: %v\n%s\n%s", mode, err, report.String(), out.String())
+		}
 	}
 }

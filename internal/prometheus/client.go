@@ -20,8 +20,8 @@ import (
 const step = 86400 / analysis.SamplesPerDay
 
 // Collect uses seven-day chunks to stay below common query point limits.
-func Collect(ctx context.Context, endpoint string, queries config.Events, end int64, days int) ([]analysis.Day, error) {
-	history := make([]analysis.Day, days)
+func Collect(ctx context.Context, endpoint string, queries config.Events, end int64, days int) ([]analysis.Sample, error) {
+	history := make([]analysis.Sample, days*analysis.SamplesPerDay)
 	start := end - int64(days)*86400 + step
 	for from := start; from <= end; from += 7 * 86400 {
 		to := min(end, from+7*86400-step)
@@ -45,9 +45,7 @@ func Collect(ctx context.Context, endpoint string, queries config.Events, end in
 			if n == 0 {
 				continue
 			}
-			d := &history[(t-start)/86400]
-			d.ErrorSum += b / n
-			d.Samples++
+			history[(t-start)/step] = analysis.Sample{Error: b / n, Total: n}
 		}
 	}
 	return history, nil

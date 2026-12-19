@@ -14,7 +14,6 @@ import (
 	"github.com/mrgb7/slo-calculus/internal/analysis"
 	"github.com/mrgb7/slo-calculus/internal/config"
 	"github.com/mrgb7/slo-calculus/internal/prometheus"
-	"github.com/mrgb7/slo-calculus/internal/prophet"
 	"github.com/mrgb7/slo-calculus/internal/sloth"
 )
 
@@ -34,7 +33,7 @@ func run(ctx context.Context, args []string, out, report io.Writer) error {
 		return nil
 	}
 	if args[0] == "--version" {
-		fmt.Fprintln(out, "SLO Calculus v0.5.0")
+		fmt.Fprintln(out, "SLO Calculus v0.6.0")
 		return nil
 	}
 	if args[0] == "dependencies" {
@@ -49,11 +48,12 @@ func run(ctx context.Context, args []string, out, report io.Writer) error {
 	output := f.String("output", "", "new Sloth YAML file (default stdout)")
 	endpoint := f.String("prometheus-url", "", "override Prometheus URL")
 	days := f.Int("days", 180, "history in days (60–730)")
-	forecast := f.Bool("forecast", false, "validate and apply a 30-day forecast (default model: Prophet)")
+	forecast := f.Bool("forecast", false, "validate and apply 30-day bootstrap scenarios")
 	forecastMin := f.Float64("forecast-attainment", 95, "minimum validated forecast pass percentage")
-	model := f.String("model", "", "enable forecasting with prophet or bootstrap")
+	model := f.String("model", "", "bootstrap (alias for --forecast)")
 	minimum := f.Float64("attainment", 95, "minimum historical attainment percent")
-	aware := f.Bool("dependency-aware", false, "cap targets at the lowest direct hard dependency recommendation")
+	aware := f.Bool("dependency-aware", false, "apply the hard dependency target cap")
+	mode := f.String("dependency-mode", "", "enable dependency analysis: cap, independent or measured")
 	journey := f.String("journey", "", "select a journey for --dependency-aware")
 	if err := f.Parse(args[1:]); err != nil {
 		return err
@@ -77,27 +77,33 @@ func run(ctx context.Context, args []string, out, report io.Writer) error {
 	if c.Prometheus.URL == "" {
 		return fmt.Errorf("set prometheus.url or -prometheus-url")
 	}
-	if *forecast && *model == "" {
-		*model = "prophet"
-	}
-	if *model != "" && *model != "prophet" && *model != "bootstrap" {
-		return fmt.Errorf("model must be prophet or bootstrap")
+	if *model != "" && *model != "bootstrap" {
+		return fmt.Errorf("only --model bootstrap is supported")
 	}
 	if !(*forecastMin > 0 && *forecastMin <= 100) {
 		return fmt.Errorf("forecast-attainment must be in (0,100]")
 	}
 	f.Visit(func(option *flag.Flag) {
-		if option.Name == "forecast-attainment" && *model == "" {
-			*model = "prophet"
+		if option.Name == "forecast-attainment" || option.Name == "model" {
+			*forecast = true
 		}
 	})
-	if *journey != "" && !*aware {
-		return fmt.Errorf("--journey requires --dependency-aware")
+	if *aware && *mode == "" {
+		*mode = "cap"
 	}
-	settings := analysisSettings{days: *days, minimum: *minimum / 100, policy: forecastPolicy{*model, *forecastMin / 100}, end: time.Now().UTC().Truncate(24 * time.Hour)}
+	switch *mode {
+	case "":
+		if *journey != "" {
+			return fmt.Errorf("--journey requires --dependency-aware or --dependency-mode")
+		}
+	case "cap", "independent", "measured":
+	default:
+		return fmt.Errorf("dependency-mode must be cap, independent or measured")
+	}
+	settings := analysisSettings{days: *days, minimum: *minimum / 100, policy: forecastPolicy{*forecast, *forecastMin / 100}, end: time.Now().UTC().Truncate(24 * time.Hour)}
 	var caps map[string]float64
-	if *aware {
-		caps, err = settings.dependencyCaps(ctx, c, *input, *journey, report)
+	if *mode != "" {
+		caps, err = settings.dependencyCaps(ctx, c, *input, *journey, *mode, report)
 		if err != nil {
 			return err
 		}
@@ -126,7 +132,7 @@ func run(ctx context.Context, args []string, out, report io.Writer) error {
 }
 
 type forecastPolicy struct {
-	model   string
+	enabled bool
 	minimum float64
 }
 
@@ -145,10 +151,11 @@ func (a analysisSettings) analyze(ctx context.Context, c config.Service, caps ma
 	}
 	targets := map[string]float64{}
 	for _, s := range c.SLIs {
-		history, err := prometheus.Collect(ctx, c.Prometheus.URL, s.Events, end.Unix(), days)
+		samples, err := prometheus.Collect(ctx, c.Prometheus.URL, s.Events, end.Unix(), days)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", s.Name, err)
 		}
+		history := analysis.Daily(samples)
 		result, err := analysis.Evaluate(history, minimum)
 		if err != nil {
 			if result.Windows > 0 {
@@ -156,8 +163,8 @@ func (a analysisSettings) analyze(ctx context.Context, c config.Service, caps ma
 			}
 			return nil, fmt.Errorf("%s: %w", s.Name, err)
 		}
-		if policy.model != "" {
-			err = policy.apply(ctx, history, end, &result, report)
+		if policy.enabled {
+			err = policy.apply(history, &result, report)
 		}
 		if limit, ok := caps[s.Name]; ok && err == nil {
 			base := result.Recommended
@@ -165,7 +172,7 @@ func (a analysisSettings) analyze(ctx context.Context, c config.Service, caps ma
 			fmt.Fprintf(report, "%s: standalone %g%% | hard dependency policy cap %g%% | final %g%%\n", s.Name, base, limit, result.Recommended)
 		}
 		if err == nil || result.Recommended == 0 {
-			printReport(report, s.Name, result, minimum, policy.model != "")
+			printReport(report, s.Name, result, minimum, policy.enabled)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", s.Name, err)
@@ -175,24 +182,18 @@ func (a analysisSettings) analyze(ctx context.Context, c config.Service, caps ma
 	return targets, nil
 }
 
-func (p forecastPolicy) apply(ctx context.Context, history []analysis.Day, end time.Time, result *analysis.Result, report io.Writer) error {
-	predict := func(days []analysis.Day, daysAgo int) ([]float64, error) {
-		if p.model == "bootstrap" {
-			return analysis.Bootstrap(days), nil
-		}
-		return prophet.Forecast(ctx, days, end.AddDate(0, 0, -daysAgo))
+func (p forecastPolicy) apply(history []analysis.Day, result *analysis.Result, report io.Writer) error {
+	predict := func(days []analysis.Day, _ int) ([]float64, error) {
+		return analysis.Bootstrap(days), nil
 	}
 	validation, err := analysis.Validate(history, predict)
 	if err != nil {
 		return err
 	}
-	ratios, err := predict(history, 0)
-	if err != nil {
-		return err
-	}
+	ratios := analysis.Bootstrap(history)
 	sort.Float64s(ratios)
 	n := len(ratios)
-	fmt.Fprintf(report, "%s: holdouts=%d, mean CRPS %.8g vs baseline %.8g (lower is better)\n", p.model, validation.Folds, validation.ModelCRPS, validation.BaselineCRPS)
+	fmt.Fprintf(report, "bootstrap: holdouts=%d, mean CRPS %.8g vs baseline %.8g (lower is better)\n", validation.Folds, validation.ModelCRPS, validation.BaselineCRPS)
 	fmt.Fprintf(report, "%d paths, next 30-day SLI median %.5f%% (P05–P95 %.5f%%–%.5f%%)\n", n, 100*(1-ratios[n/2]), 100*(1-ratios[95*n/100]), 100*(1-ratios[5*n/100]))
 	if reason := validation.FallbackReason(); reason != "" {
 		fmt.Fprintf(report, "Historical fallback: %s. Forecast is advisory.\n", reason)

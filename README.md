@@ -105,9 +105,17 @@ slo-calculus analyze --input checkout.yaml --dependency-aware --journey complete
 slo-calculus generate --input checkout.yaml --dependency-aware --journey complete-purchase --output sloth.yaml
 ```
 
-The [hard dependency rule](#hard-dependency-rule) caps the standalone target
-at the lowest matching hard dependency target. Use equivalent SLI definitions:
-matching names alone cannot verify semantics. Only the parent's queries are exported.
+Select the calculation with `--dependency-mode`. Any mode enables dependency
+analysis. Without a mode or `--dependency-aware`, selection is standalone.
+
+| Mode | Additional evidence used to cap the parent target |
+| --- | --- |
+| `cap` (same as `--dependency-aware`) | The lowest matching hard dependency target. |
+| `independent` | Also backtest the product of aligned five-minute success ratios. This is an estimate assuming independent failures within each interval. |
+| `measured` | Also backtest the observed fraction of journeys where all required operations succeeded, counting overlapping failures once. |
+
+Only the parent's original queries are exported. The [hard dependency rule](#hard-dependency-rule)
+explains the calculation and its assumptions.
 
 The CLI uses the parent endpoint, time window and forecast settings for
 all queries. Each child file must identify the expected service and have
@@ -115,32 +123,52 @@ an SLI with the same name for every parent SLI. The CLI stops on missing
 measurements or unmatched SLIs. Only direct hard dependencies participate.
 Unscoped hard dependencies always apply. Select `--journey` when several
 hard dependency journeys exist. This filters dependency entries, not PromQL;
-scope the queries themselves to the relevant traffic.
+scope the queries themselves to the relevant traffic. Names alone cannot
+verify that the SLIs describe equivalent outcomes.
+
+### Measuring overlapping failures
+
+The [journey example](examples/journey/checkout.yaml) expects a counter
+`checkout_journeys_total` incremented **once per completed attempt** after
+retries and fallback. Its mutually exclusive `outcome` values are `ok`,
+`payment`, `inventory`, `both` and `internal` (parent-only failure).
+Each child's denominator is all attempts, not the number of downstream calls.
+The parent SLI includes this field alongside `events`:
+
+```yaml
+joint_error_query: sum(rate(checkout_journeys_total{outcome=~"payment|inventory|both"}[{{.window}}]))
+```
+
+```sh
+./slo-calculus analyze --input examples/journey/checkout.yaml --dependency-mode measured
+./slo-calculus analyze --input examples/journey/checkout.yaml --dependency-mode independent
+```
+
+Supply a `joint_error_query` per parent SLI covering exactly the selected
+hard dependencies. The CLI divides by the parent's `total_query`. Aggregate
+service counters alone cannot reveal which journeys failed together.
+If you only have independent service measurements, use `cap` or explicitly
+evaluate the independence assumption.
 
 ## Forecasting
 
-Starting in v0.2.0, `--forecast` uses **Prophet**. Install it once in a
-local Python environment (tested with Python 3.13):
+`--forecast` runs a reproducible day-block bootstrap in Go. `--model bootstrap`
+is an alias. No external runtime is required.
 
 ```sh
-python3 -m venv ~/.local/share/slo-calculus/prophet
-~/.local/share/slo-calculus/prophet/bin/pip install prophet==1.6.0
 ./slo-calculus analyze --input service.yaml --days 180 --forecast
 ./slo-calculus generate --input service.yaml --days 180 --forecast --forecast-attainment 95 --output hybrid.yaml
 ```
 
-Set `SLO_CALCULUS_PYTHON` to another Python executable to override that
-environment. If the default environment is absent the CLI tries `python3`.
-For the original Go-only simulation, use `--model bootstrap` instead.
-### Hybrid selection (v0.3.0)
+### Hybrid selection
 
 With `--forecast` or `--model`, both `analyze` and `generate` test the
 selected model before letting it change the objective. Without these flags,
 selection is historical. `--forecast-attainment` also enables forecasting.
 
 1. Walk forward over the latest six non-overlapping 30-day holdouts, or
-   as many as fit after at least 30 training days. Fit each forecast only
-   on observations before its holdout.
+   as many as fit after at least 30 training days. Resample only observations
+   before each holdout.
 2. Compare the model's mean continuous ranked probability score (CRPS)
    with predicting the previous 30-day error ratio unchanged. Lower is
    better. Require at least three holdouts (120 days total) and a strictly
@@ -170,10 +198,12 @@ flowchart TD
     API -->|Five-minute samples| Collector
     Collector --> Days[Pair samples and check daily coverage]
     Days --> Backtest[Backtest rolling 30-day windows]
-    Days -.->|Optional forecast| Forecast[Prophet or day bootstrap]
-    Backtest --> Target[Select standalone target per service and SLI]
+    Collector -.->|Independent or measured| Joint[Combine aligned hard dependency outcomes]
+    Joint --> Days
+    Days -.->|Optional forecast| Forecast[Day bootstrap]
+    Backtest --> Target[Select parent, child and optional joint targets]
     Target -->|Parent target| Final[Apply hard dependency cap if enabled]
-    Target -.->|Hard dependency targets| Cap[Minimum target per matching SLI]
+    Target -.->|Child and optional joint targets| Cap[Minimum target per matching SLI]
     Cap --> Final
     Final --> Report[CLI report]
     Forecast -.->|Scenario pass rates| Report
@@ -196,7 +226,7 @@ multiple windows.
 | [`internal/config`](internal/config) | Validate service metadata and query templates. |
 | [`internal/prometheus`](internal/prometheus) | Fetch paired rates and summarize error ratios by UTC day. |
 | [`internal/analysis`](internal/analysis) | Check coverage, backtest candidates, select targets, and run optional simulations without network access. |
-| [`internal/prophet`](internal/prophet) | Run the embedded Python model locally using daily error ratios. |
+| [`internal/analysis/dependencies.go`](internal/analysis/dependencies.go) | Align valid slots, estimate independent success or validate measured failure unions. |
 | [`internal/sloth`](internal/sloth) | Combine selected targets with the original queries in a `prometheus/v1` definition. |
 
 ## How the recommendation works
@@ -215,8 +245,9 @@ multiple windows.
 4. Choose the highest candidate passing at least 95% of windows (change with
    `-attainment 90`) and consuming at most 70% of budget on average. When
    forecasting is enabled and validated, also require the forecast pass rate.
-5. With `--dependency-aware`, cap that result at the lowest matching direct
-   hard dependency target. If any required SLI has insufficient data or no
+5. In dependency modes, cap that result at the lowest matching direct
+   hard dependency target and, when computed, the joint target.
+   If any required SLI has insufficient data or no
    eligible candidate, no specification is emitted.
 
 See [Sources and policy choices](#sources-and-policy-choices) for the origin
@@ -317,9 +348,9 @@ inventory each fail on different purchases, checkout can be less reliable
 than either one. Counting every retry as a separate purchase would also
 break the shared denominator.
 
-**CLI policy.** SLO Calculus compares recommended objectives, not measured
-joint probabilities. For each SLI, let $T_s$ be the parent's standalone
-target and $T_i$ the standalone target of direct hard dependency $i$:
+**Target cap.** For each SLI, let $T_s$ be the parent's standalone
+target and $T_i$ the standalone target of direct hard dependency $i$.
+In `cap` mode the policy is:
 
 ```math
 T_{\mathrm{final}} = \min\left(T_s,\ \min_{i \in H} T_i\right)
@@ -334,25 +365,41 @@ The cap never raises a target. A published dependency SLO is not a ceiling
 on its actual performance. Keep measuring the journey directly: for example,
 a slow 5xx from payment need not produce a slow 5xx from checkout.
 
-### Prophet forecast
+### Joint dependency calculation
 
-Prophet fits the daily error ratio $y_d=s_d/n_d$ as a piecewise linear
-trend plus weekly seasonality and residual noise. Daily aggregates cannot
-resolve hourly patterns. Yearly seasonality is disabled.
+Let $r_{i,t}$ be dependency $i$'s error ratio in five-minute slot $t$.
+`independent` multiplies success ratios **within each slot**, never SLO targets:
 
-The model draws 2,000 paths for the 30 days starting at the UTC cutoff.
-Each path $b$ gives one monthly error ratio:
+```math
+r_{H,t}=1-\prod_{i\in H}(1-r_{i,t})
+```
 
-$$
-R_b^* = \frac{1}{30}\sum_{j=1}^{30}\min(1,\max(0,\hat y_{b,j}))
-$$
+`measured` instead uses the rate $u_t$ of journeys with at least one hard
+failure and the total eligible journey rate $q_t$. The union must contain
+each individual failure set and cannot exceed their sum or the parent
+failure rate $r_{s,t}$:
 
-The CLI reports the median and 5th–95th percentiles of $1-R_b^*$ and the
-fraction of paths with $R_b^* \le B(p)$ for each objective. These are
-model estimates, not calibrated guarantees. Rare incidents and changes in
-traffic or deployments can make the interval too narrow.
+```math
+r_{H,t} = u_t/q_t,\qquad \max_i r_{i,t} \le r_{H,t} \le \min(1,r_{s,t},\sum_i r_{i,t})
+```
 
-### Bootstrap alternative
+The CLI rejects inconsistent ratios and child totals differing from the parent
+by more than one part per million. These checks cannot prove shared identity.
+Both joint modes skip incomplete slots, enforce 99% daily coverage on the
+aligned data, and report one minus the mean joint error across valid slots.
+The usual rolling-window selection and optional bootstrap produce a joint
+target $T_H$. The final rule is:
+
+```math
+T_{\mathrm{final}}=\min(T_s,T_H,\min_{i\in H}T_i)
+```
+
+For example, if each of two operations fails on 4 of 10,000 attempts and
+2 failures overlap, measured joint success is 99.94% (6 unique failures).
+Independence estimates 99.920016%. The parent is not multiplied in again:
+its own SLI already includes propagated failures.
+
+### Day bootstrap
 
 With `--model bootstrap`, each scenario $b$ draws 30 day indices $d_{b,j}$ uniformly
 with replacement from the observed days. The report shows the fraction of
@@ -365,7 +412,8 @@ R_b^* = \frac{\sum_{j=1}^{30} s_{d_{b,j}}}{\sum_{j=1}^{30} n_{d_{b,j}}},
 $$
 
 Resampling whole days preserves within-day patterns but breaks multi-day
-trends. The same validation and selection rules apply to both models.
+trends. The report uses sorted samples for the median and 5th–95th percentiles
+of simulated success. Pass rates describe scenarios, not calibrated probabilities.
 
 ## Sources and policy choices
 
@@ -386,8 +434,8 @@ PDF pages use the file's 1-based page numbers.
 | [Hard dependencies](#hard-dependency-rule) | Hidalgo, Ch. 4, “Service Dependencies,” PDF pp. 74–76. The inequality follows from probability monotonicity: if success of A requires success of B, then every A success is also a B success. Applying a minimum to *recommended targets* is a project policy. |
 | [Walk-forward validation](#forecast-validation-and-hybrid-objective) | Hyndman and Athanasopoulos, *Forecasting: Principles and Practice*, 3rd ed., [time series cross-validation](https://otexts.com/fpp3/tscv.html) and [naïve forecasts](https://otexts.com/fpp3/simple-methods.html). Each fold trains only on earlier observations. |
 | [CRPS](#forecast-validation-and-hybrid-objective) | Gneiting and Raftery (2007), [Strictly Proper Scoring Rules, Prediction, and Estimation](https://doi.org/10.1198/016214506000001437). The CLI uses the lower-is-better [ensemble CRPS formula](https://scoringrules.readthedocs.io/en/latest/generated/scoringrules.crps_ensemble.html), replacing expectations with averages over equally weighted paths. |
-| [Prophet](#prophet-forecast) | Taylor and Letham (2018), [Forecasting at Scale](https://doi.org/10.1080/00031305.2017.1380080), and Prophet's [uncertainty documentation](https://facebook.github.io/prophet/docs/uncertainty_intervals.html) describe the trend, seasonality and predictive uncertainty model. |
-| [Day bootstrap](#bootstrap-alternative) | Hyndman and Athanasopoulos, [bootstrapping and bagging](https://otexts.com/fpp3/bootstrap.html), describe resampling contiguous blocks. The CLI uses a simplified variant that resamples whole UTC days directly. |
+| [Joint calculation](#joint-dependency-calculation) | The [NIST series model](https://www.itl.nist.gov/div898/handbook/apr/section1/apr182.htm) gives the product rule under independence. The measured check uses set inclusion and the union bound. |
+| [Day bootstrap](#day-bootstrap) | Hyndman and Athanasopoulos, [bootstrapping and bagging](https://otexts.com/fpp3/bootstrap.html), describe resampling contiguous blocks. The CLI uses a simplified variant that resamples whole UTC days directly. |
 
 ### SLO Calculus defaults
 
@@ -399,8 +447,8 @@ These are engineering choices, not thresholds prescribed by the references.
 | Historical selection | Test a fixed candidate list. Require 95% window attainment (`--attainment`) and at most 70% mean budget use, leaving 30% average headroom. Choose the highest passing candidate. | [Historical policy](internal/analysis/analysis.go) |
 | Forecast validation | Require 3–6 non-overlapping 30-day holdouts and lower mean CRPS than repeating the previous month's error ratio. Otherwise keep historical selection. | [Validation](internal/analysis/hybrid.go) |
 | Forecast selection | Require 95% of paths to pass (`--forecast-attainment`). This is a risk preference, not a 95% confidence guarantee. | [Hybrid policy](internal/analysis/hybrid.go) |
-| Simulation | Use 2,000 Prophet paths or 10,000 resampled months. Clip Prophet's daily error ratios to the valid range before averaging. | [Prophet](internal/prophet/model.py) · [Bootstrap](internal/analysis/bootstrap.go) |
-| Dependency cap | With `--dependency-aware`, use the minimum of the parent and direct hard dependency targets. | [Dependency selection](dependencies.go) · [Final target](main.go) |
+| Simulation | Use 10,000 resampled months with a fixed seed. | [Bootstrap](internal/analysis/bootstrap.go) |
+| Dependency cap | Minimum of parent, direct hard dependencies and optional joint target. | [Dependency selection](dependencies.go) · [Final target](main.go) |
 
 PDF source: `Implementing Service Level Objectives A Practical Guide to SLIs, SLOs, and Error Budgets (Alex Hidalgo) (z-library.sk, 1lib.sk, z-lib.sk).pdf`.
 
@@ -409,8 +457,6 @@ PDF source: `Implementing Service Level Objectives A Practical Guide to SLIs, SL
 ```sh
 go test ./...
 go vet ./...
-# Optional integration check with Prophet installed:
-TEST_PROPHET=1 go test -count=1 ./...
 # Optional integration check with Sloth on PATH:
 SLOTH_BIN=sloth go test -count=1 ./...
 ```

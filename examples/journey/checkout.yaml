@@ -1,0 +1,13 @@
+service: checkout-service
+prometheus:
+  url: http://127.0.0.1:8428
+dependencies:
+  - {service: payment-service, type: hard, journey: complete-purchase, config: payment.yaml}
+  - {service: inventory-service, type: hard, journey: complete-purchase, config: inventory.yaml}
+slis:
+  - name: purchase
+    description: Completed purchases after retries and fallback
+    joint_error_query: sum(rate(checkout_journeys_total{outcome=~"payment|inventory|both"}[{{.window}}]))
+    events:
+      error_query: sum(rate(checkout_journeys_total{outcome=~"payment|inventory|both|internal"}[{{.window}}]))
+      total_query: sum(rate(checkout_journeys_total[{{.window}}]))

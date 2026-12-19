@@ -21,6 +21,7 @@ type SLI struct {
 	Name        string
 	Description string `yaml:"description,omitempty"`
 	Events      Events
+	JointError  string `yaml:"joint_error_query,omitempty"`
 }
 
 type Service struct {
@@ -49,6 +50,9 @@ func Read(r io.Reader) (Service, error) {
 			return c, fmt.Errorf("SLI %q: require distinct alphanumeric names with optional hyphens", s.Name)
 		}
 		seen[s.Name] = true
+		if s.JointError != "" && !strings.Contains(s.JointError, Window) {
+			return c, fmt.Errorf("%s: joint_error_query must contain %s", s.Name, Window)
+		}
 		if !strings.Contains(s.Events.Error, Window) || !strings.Contains(s.Events.Total, Window) {
 			return c, fmt.Errorf("%s: both queries must contain %s", s.Name, Window)
 		}

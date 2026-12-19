@@ -1,0 +1,6 @@
+service: inventory-service
+slis:
+  - name: purchase
+    events:
+      error_query: sum(rate(checkout_journeys_total{outcome=~"inventory|both"}[{{.window}}]))
+      total_query: sum(rate(checkout_journeys_total[{{.window}}]))
