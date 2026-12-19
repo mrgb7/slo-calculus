@@ -2,9 +2,9 @@ package analysis
 
 import "math/rand"
 
-// bootstrap resamples complete UTC days with replacement. A fixed seed keeps
+// Bootstrap resamples complete UTC days with replacement. A fixed seed keeps
 // reports reproducible. It preserves within-day patterns but not long trends.
-func bootstrap(days []Day) []float64 {
+func Bootstrap(days []Day) []float64 {
 	rng := rand.New(rand.NewSource(1))
 	ratios := make([]float64, 10000)
 	for i := range ratios {

@@ -12,10 +12,11 @@ func TestIncidentLeavesRollingWindow(t *testing.T) {
 	}
 	// A 6% error day affects exactly the first window (0.2% error).
 	days[0].ErrorSum = 0.06 * SamplesPerDay
-	r, err := Evaluate(days, 0.95, true)
+	r, err := Evaluate(days, 0.95)
 	if err != nil {
 		t.Fatal(err)
 	}
+	r.AddScenarios(Bootstrap(days))
 	if r.Windows != 31 || r.Recommended != 99.99 {
 		t.Fatalf("unexpected result %+v", r)
 	}
@@ -38,7 +39,7 @@ func TestIncompleteDayStopsRecommendation(t *testing.T) {
 		days[i].Samples = SamplesPerDay
 	}
 	days[20].Samples = 0
-	if _, err := Evaluate(days, 0.95, false); err == nil {
+	if _, err := Evaluate(days, 0.95); err == nil {
 		t.Fatal("missing data treated as success")
 	}
 }

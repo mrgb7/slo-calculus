@@ -23,13 +23,30 @@ Set `PROMETHEUS_TOKEN` for bearer authentication or use `-prometheus-url`
 to override the endpoint.
 
 ```sh
-./slo-calculus analyze -input service.yaml -days 90 -forecast
+./slo-calculus analyze -input service.yaml -days 90
 ./slo-calculus generate -input service.yaml -days 90 -output sloth.yaml
 sloth generate -i sloth.yaml -o rules.yaml
 ```
 
 Reports go to stderr. `generate` writes YAML to stdout unless `-output`
 names a new file. Sloth is only needed to turn that YAML into rules.
+
+## Forecasting
+
+Starting in v0.2.0, `--forecast` uses **Prophet**. Install it once in a
+local Python environment (tested with Python 3.13):
+
+```sh
+python3 -m venv ~/.local/share/slo-calculus/prophet
+~/.local/share/slo-calculus/prophet/bin/pip install prophet==1.6.0
+./slo-calculus analyze --input service.yaml --days 90 --forecast
+```
+
+Set `SLO_CALCULUS_PYTHON` to another Python executable to override that
+environment. If the default environment is absent the CLI tries `python3`.
+For the original Go-only simulation, use `--model bootstrap` instead.
+Both models work with `generate` too. Forecasts are advisory; the exported
+objective still comes from historical attainment and budget use.
 
 ## Architecture
 
@@ -44,10 +61,10 @@ flowchart TD
     API -->|Five-minute samples| Collector
     Collector --> Days[Pair samples and check daily coverage]
     Days --> Backtest[Backtest rolling 30-day windows]
-    Days -.->|Optional -forecast| Bootstrap[Resample whole days]
+    Days -.->|Optional forecast| Forecast[Prophet or day bootstrap]
     Backtest --> Target[Select objective]
     Target --> Report[CLI report]
-    Bootstrap -.->|Scenario pass rates| Report
+    Forecast -.->|Scenario pass rates| Report
     Config -->|Original PromQL templates| Export[Sloth exporter]
     Target -->|generate only| Export
     Export --> Spec[Sloth YAML]
@@ -64,6 +81,7 @@ multiple windows. Forecasts feed the report only.
 | [`internal/config`](internal/config) | Validate service metadata and query templates. |
 | [`internal/prometheus`](internal/prometheus) | Fetch paired rates and summarize error ratios by UTC day. |
 | [`internal/analysis`](internal/analysis) | Check coverage, backtest candidates, select targets, and run optional simulations without network access. |
+| [`internal/prophet`](internal/prophet) | Run the embedded Python model locally using daily error ratios. |
 | [`internal/sloth`](internal/sloth) | Combine selected targets with the original queries in a `prometheus/v1` definition. |
 
 ## How the recommendation works
@@ -145,9 +163,27 @@ one leaves enough budget under the default policy.
 | 99.95% | 0.05% | 100% | 0.04 / 0.05 = 80% | Above 70% limit |
 | 99.99% | 0.01% | 0% | 0.04 / 0.01 = 400% | Fails both limits |
 
-### Optional bootstrap scenarios
+### Prophet forecast
 
-With `-forecast`, each scenario $b$ draws 30 day indices $d_{b,j}$ uniformly
+Prophet fits the daily error ratio $y_d=s_d/n_d$ as a piecewise linear
+trend plus weekly seasonality and residual noise. Daily aggregates cannot
+resolve hourly patterns. Yearly seasonality is disabled.
+
+The model draws 2,000 paths for the 30 days starting at the UTC cutoff.
+Each path $b$ gives one monthly error ratio:
+
+$$
+R_b^* = \frac{1}{30}\sum_{j=1}^{30}\min(1,\max(0,\hat y_{b,j}))
+$$
+
+The CLI reports the median and 5th–95th percentiles of $1-R_b^*$ and the
+fraction of paths with $R_b^* \le B(p)$ for each objective. These are
+model estimates, not calibrated guarantees. Rare incidents and changes in
+traffic or deployments can make the interval too narrow.
+
+### Bootstrap alternative
+
+With `--model bootstrap`, each scenario $b$ draws 30 day indices $d_{b,j}$ uniformly
 with replacement from the observed days. The report shows the fraction of
 $M=10{,}000$ simulated months that pass:
 
@@ -166,6 +202,8 @@ probability of future success nor changes the exported objective.
 ```sh
 go test ./...
 go vet ./...
+# Optional integration check with Prophet installed:
+TEST_PROPHET=1 go test -count=1 ./internal/prophet
 # Optional integration check with Sloth on PATH:
 SLOTH_BIN=sloth go test -count=1 ./...
 ```

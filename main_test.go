@@ -40,7 +40,7 @@ func TestGenerate(t *testing.T) {
 	}))
 	defer server.Close()
 	var out, report bytes.Buffer
-	err := run(context.Background(), []string{"generate", "-input", "examples/checkout.yaml", "-days", "60", "-prometheus-url", server.URL, "-forecast"}, &out, &report)
+	err := run(context.Background(), []string{"generate", "-input", "examples/checkout.yaml", "-days", "60", "-prometheus-url", server.URL, "-forecast", "-model", "bootstrap"}, &out, &report)
 	if err != nil {
 		t.Fatalf("%v: %s", err, report.String())
 	}

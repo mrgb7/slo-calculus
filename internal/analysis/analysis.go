@@ -29,14 +29,10 @@ type Result struct {
 
 // Evaluate chooses the highest standard objective meeting both policy limits.
 // Simulations are advisory: they cannot silently downgrade the recommendation.
-func Evaluate(days []Day, minimum float64, forecast bool) (Result, error) {
+func Evaluate(days []Day, minimum float64) (Result, error) {
 	history, err := rollingErrors(days)
 	if err != nil {
 		return Result{}, err
-	}
-	var scenarios []float64
-	if forecast {
-		scenarios = bootstrap(days)
 	}
 	result := Result{Windows: len(history)}
 	for _, objective := range []float64{90, 95, 99, 99.5, 99.9, 99.95, 99.99, 99.999} {
@@ -46,9 +42,6 @@ func Evaluate(days []Day, minimum float64, forecast bool) (Result, error) {
 			candidate.MeanBurn += ratio / budget
 		}
 		candidate.MeanBurn /= float64(len(history))
-		if forecast {
-			candidate.ScenarioPass = passRate(scenarios, budget)
-		}
 		result.Candidates = append(result.Candidates, candidate)
 		if candidate.Attainment >= minimum && candidate.MeanBurn <= maxMeanBurn+1e-12 {
 			result.Recommended = objective
@@ -58,6 +51,14 @@ func Evaluate(days []Day, minimum float64, forecast bool) (Result, error) {
 		return result, fmt.Errorf("no candidate meets the attainment and budget requirements")
 	}
 	return result, nil
+}
+
+// AddScenarios scores future 30-day error ratios without changing the target.
+func (r *Result) AddScenarios(ratios []float64) {
+	for i := range r.Candidates {
+		c := &r.Candidates[i]
+		c.ScenarioPass = passRate(ratios, (100-c.Objective)/100)
+	}
 }
 
 func passRate(ratios []float64, budget float64) float64 {
