@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGenerate(t *testing.T) {
@@ -58,5 +59,46 @@ func TestGenerate(t *testing.T) {
 		if err != nil || !bytes.Contains(rules, []byte("slo:sli_error:ratio_rate5m")) {
 			t.Fatalf("Sloth: %v %s", err, rules)
 		}
+	}
+}
+
+func TestHybridProphetExport(t *testing.T) {
+	if os.Getenv("TEST_PROPHET") == "" {
+		t.Skip("requires Prophet")
+	}
+	// A rising error ratio stays below 0.1% historically but crosses it next month.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start, _ := strconv.Atoi(r.FormValue("start"))
+		end, _ := strconv.Atoi(r.FormValue("end"))
+		query := r.FormValue("query")
+		fmt.Fprint(w, `{"status":"success","data":{"resultType":"matrix","result":[{"values":[`)
+		for i := start; i <= end; i += 300 {
+			if i > start {
+				fmt.Fprint(w, ",")
+			}
+			value := 1000000
+			if strings.Contains(query, "5..") {
+				day := (i-1)/86400 - int(time.Now().Unix()/86400) + 120
+				value = 100 + 7*day
+			}
+			fmt.Fprintf(w, `[%d,"%d"]`, i, value)
+		}
+		fmt.Fprint(w, `]}]}}`)
+	}))
+	defer server.Close()
+	var out, report bytes.Buffer
+	input := filepath.Join(t.TempDir(), "trend.yaml")
+	if err := os.WriteFile(input, []byte(`service: checkout
+slis:
+  - name: availability
+    events:
+      error_query: 'sum(rate(requests{code=~"5.."}[{{.window}}]))'
+      total_query: 'sum(rate(requests[{{.window}}]))'
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := run(context.Background(), []string{"generate", "--input", input, "--days", "120", "--prometheus-url", server.URL, "--forecast"}, &out, &report)
+	if err != nil || !strings.Contains(report.String(), "Hybrid: historical target 99.9%") || !strings.Contains(out.String(), "objective: 99.5\n") {
+		t.Fatalf("%v\n%s\n%s", err, report.String(), out.String())
 	}
 }

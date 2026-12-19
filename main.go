@@ -33,7 +33,7 @@ func run(ctx context.Context, args []string, out, report io.Writer) error {
 		return nil
 	}
 	if args[0] == "--version" {
-		fmt.Fprintln(out, "SLO Calculus v0.2.0")
+		fmt.Fprintln(out, "SLO Calculus v0.3.0")
 		return nil
 	}
 	if args[0] != "analyze" && args[0] != "generate" {
@@ -45,7 +45,8 @@ func run(ctx context.Context, args []string, out, report io.Writer) error {
 	output := f.String("output", "", "new Sloth YAML file (default stdout)")
 	endpoint := f.String("prometheus-url", "", "override Prometheus URL")
 	days := f.Int("days", 180, "history in days (60–730)")
-	forecast := f.Bool("forecast", false, "forecast the next 30 days using Prophet")
+	forecast := f.Bool("forecast", false, "validate and apply a 30-day forecast (default model: Prophet)")
+	forecastMin := f.Float64("forecast-attainment", 95, "minimum validated forecast pass percentage")
 	model := f.String("model", "", "enable forecasting with prophet or bootstrap")
 	minimum := f.Float64("attainment", 95, "minimum historical attainment percent")
 	if err := f.Parse(args[1:]); err != nil {
@@ -76,7 +77,15 @@ func run(ctx context.Context, args []string, out, report io.Writer) error {
 	if *model != "" && *model != "prophet" && *model != "bootstrap" {
 		return fmt.Errorf("model must be prophet or bootstrap")
 	}
-	targets, err := analyze(ctx, c, *days, *minimum/100, *model, report)
+	if !(*forecastMin > 0 && *forecastMin <= 100) {
+		return fmt.Errorf("forecast-attainment must be in (0,100]")
+	}
+	f.Visit(func(option *flag.Flag) {
+		if option.Name == "forecast-attainment" && *model == "" {
+			*model = "prophet"
+		}
+	})
+	targets, err := analyze(ctx, c, *days, *minimum/100, forecastPolicy{*model, *forecastMin / 100}, report)
 	if err != nil || args[0] == "analyze" {
 		return err
 	}
@@ -99,7 +108,12 @@ func run(ctx context.Context, args []string, out, report io.Writer) error {
 	return dest.Close()
 }
 
-func analyze(ctx context.Context, c config.Service, days int, minimum float64, model string, report io.Writer) (map[string]float64, error) {
+type forecastPolicy struct {
+	model   string
+	minimum float64
+}
+
+func analyze(ctx context.Context, c config.Service, days int, minimum float64, policy forecastPolicy, report io.Writer) (map[string]float64, error) {
 	end := time.Now().UTC().Truncate(24 * time.Hour)
 	fmt.Fprintf(report, "%s: %d days ending %s UTC\n", c.Service, days, end.Format(time.DateOnly))
 	targets := map[string]float64{}
@@ -109,18 +123,17 @@ func analyze(ctx context.Context, c config.Service, days int, minimum float64, m
 			return nil, fmt.Errorf("%s: %w", s.Name, err)
 		}
 		result, err := analysis.Evaluate(history, minimum)
-		if result.Windows > 0 {
-			if model != "" {
-				ratios, forecastErr := simulate(ctx, model, history, end)
-				if forecastErr != nil {
-					return nil, fmt.Errorf("%s: %w", s.Name, forecastErr)
-				}
-				result.AddScenarios(ratios)
-				sort.Float64s(ratios)
-				n := len(ratios)
-				fmt.Fprintf(report, "%s / %s: %d paths, next 30-day SLI median %.5f%% (P05–P95 %.5f%%–%.5f%%)\n", s.Name, model, n, 100*(1-ratios[n/2]), 100*(1-ratios[95*n/100]), 100*(1-ratios[5*n/100]))
+		if err != nil {
+			if result.Windows > 0 {
+				printReport(report, s.Name, result, minimum, false)
 			}
-			printReport(report, s.Name, result, minimum, model != "")
+			return nil, fmt.Errorf("%s: %w", s.Name, err)
+		}
+		if policy.model != "" {
+			err = policy.apply(ctx, history, end, &result, report)
+		}
+		if err == nil || result.Recommended == 0 {
+			printReport(report, s.Name, result, minimum, policy.model != "")
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", s.Name, err)
@@ -130,18 +143,38 @@ func analyze(ctx context.Context, c config.Service, days int, minimum float64, m
 	return targets, nil
 }
 
-func simulate(ctx context.Context, model string, days []analysis.Day, end time.Time) ([]float64, error) {
-	if model == "bootstrap" {
-		return analysis.Bootstrap(days), nil
+func (p forecastPolicy) apply(ctx context.Context, history []analysis.Day, end time.Time, result *analysis.Result, report io.Writer) error {
+	predict := func(days []analysis.Day, daysAgo int) ([]float64, error) {
+		if p.model == "bootstrap" {
+			return analysis.Bootstrap(days), nil
+		}
+		return prophet.Forecast(ctx, days, end.AddDate(0, 0, -daysAgo))
 	}
-	return prophet.Forecast(ctx, days, end)
+	validation, err := analysis.Validate(history, predict)
+	if err != nil {
+		return err
+	}
+	ratios, err := predict(history, 0)
+	if err != nil {
+		return err
+	}
+	sort.Float64s(ratios)
+	n := len(ratios)
+	fmt.Fprintf(report, "%s: holdouts=%d, mean CRPS %.8g vs baseline %.8g (lower is better)\n", p.model, validation.Folds, validation.ModelCRPS, validation.BaselineCRPS)
+	fmt.Fprintf(report, "%d paths, next 30-day SLI median %.5f%% (P05–P95 %.5f%%–%.5f%%)\n", n, 100*(1-ratios[n/2]), 100*(1-ratios[95*n/100]), 100*(1-ratios[5*n/100]))
+	if reason := validation.FallbackReason(); reason != "" {
+		fmt.Fprintf(report, "Historical fallback: %s. Forecast is advisory.\n", reason)
+	} else {
+		fmt.Fprintf(report, "Hybrid: historical target %g%%; require >= %g%% scenario pass.\n", result.Recommended, p.minimum*100)
+	}
+	return result.ApplyForecast(ratios, validation, p.minimum)
 }
 
 func printReport(w io.Writer, name string, r analysis.Result, minimum float64, forecast bool) {
 	fmt.Fprintf(w, "\n%s: %d rolling 30-day windows; require >= %g%% attainment and <= 70%% mean budget use\n", name, r.Windows, minimum*100)
 	fmt.Fprint(w, "  Objective  Attainment  Mean budget")
 	if forecast {
-		fmt.Fprint(w, "  Scenario pass (advisory)")
+		fmt.Fprint(w, "  Scenario pass")
 	}
 	fmt.Fprintln(w)
 	for _, c := range r.Candidates {

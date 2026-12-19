@@ -28,7 +28,7 @@ type Result struct {
 }
 
 // Evaluate chooses the highest standard objective meeting both policy limits.
-// Simulations are advisory: they cannot silently downgrade the recommendation.
+// ApplyForecast optionally narrows this historical selection after validation.
 func Evaluate(days []Day, minimum float64) (Result, error) {
 	history, err := rollingErrors(days)
 	if err != nil {

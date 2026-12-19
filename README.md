@@ -39,14 +39,34 @@ local Python environment (tested with Python 3.13):
 ```sh
 python3 -m venv ~/.local/share/slo-calculus/prophet
 ~/.local/share/slo-calculus/prophet/bin/pip install prophet==1.6.0
-./slo-calculus analyze --input service.yaml --days 90 --forecast
+./slo-calculus analyze --input service.yaml --days 180 --forecast
+./slo-calculus generate --input service.yaml --days 180 --forecast --forecast-attainment 95 --output hybrid.yaml
 ```
 
 Set `SLO_CALCULUS_PYTHON` to another Python executable to override that
 environment. If the default environment is absent the CLI tries `python3`.
 For the original Go-only simulation, use `--model bootstrap` instead.
-Both models work with `generate` too. Forecasts are advisory; the exported
-objective still comes from historical attainment and budget use.
+### Hybrid selection (v0.3.0)
+
+With `--forecast` or `--model`, both `analyze` and `generate` test the
+selected model before letting it change the objective. Without these flags,
+selection is historical. `--forecast-attainment` also enables forecasting.
+
+1. Walk forward over the latest six non-overlapping 30-day holdouts, or
+   as many as fit after at least 30 training days. Fit each forecast only
+   on observations before its holdout.
+2. Compare the model's mean continuous ranked probability score (CRPS)
+   with predicting the previous 30-day error ratio unchanged. Lower is
+   better. Require at least three holdouts (120 days total) and a strictly
+   better score. Otherwise the CLI explains the historical fallback.
+3. Forecast with all available history. If validation passed, choose the
+   highest historically eligible objective that also passes at least
+   `--forecast-attainment` percent of paths (default 95). If none qualify,
+   generation fails. Model execution errors also stop generation.
+
+For example, if 99.9% passes the historical checks but only 80% of forecast
+paths, a validated model can lower the exported target to 99.5% if that
+candidate passes. Review any reduction against user requirements.
 
 ## Architecture
 
@@ -65,6 +85,8 @@ flowchart TD
     Backtest --> Target[Select objective]
     Target --> Report[CLI report]
     Forecast -.->|Scenario pass rates| Report
+    Forecast --> Validation[Walk-forward comparison with persistence]
+    Validation -->|Only if validated| Target
     Config -->|Original PromQL templates| Export[Sloth exporter]
     Target -->|generate only| Export
     Export --> Spec[Sloth YAML]
@@ -73,7 +95,7 @@ flowchart TD
 
 The collector substitutes `5m` for `{{.window}}` only when querying Prometheus.
 The exporter keeps the original placeholder so Sloth can generate rules for
-multiple windows. Forecasts feed the report only.
+multiple windows.
 
 | Component | Responsibility |
 | --- | --- |
@@ -163,6 +185,25 @@ one leaves enough budget under the default policy.
 | 99.95% | 0.05% | 100% | 0.04 / 0.05 = 80% | Above 70% limit |
 | 99.99% | 0.01% | 0% | 0.04 / 0.01 = 400% | Fails both limits |
 
+### Forecast validation and hybrid objective
+
+For predicted monthly error ratios $X_1,\ldots,X_M$ and the observed
+holdout ratio $y$, each fold scores the entire forecast distribution:
+
+$$
+\mathrm{CRPS} = \frac{1}{M}\sum_i |X_i-y|
+- \frac{1}{2M^2}\sum_i\sum_j |X_i-X_j|
+$$
+
+A single baseline prediction scores its absolute error. Beating the
+baseline is a screening rule, not evidence that tail probabilities are
+calibrated. With validation passed, the hybrid rule adds one constraint
+to the historical selection, using forecast pass threshold $f$:
+
+$$
+p^* = \max \{p \in C : A(p) \ge a,\ U(p) \le 0.70,\ \mathrm{ScenarioPass}(p) \ge f\}
+$$
+
 ### Prophet forecast
 
 Prophet fits the daily error ratio $y_d=s_d/n_d$ as a piecewise linear
@@ -194,8 +235,7 @@ R_b^* = \frac{\sum_{j=1}^{30} s_{d_{b,j}}}{\sum_{j=1}^{30} n_{d_{b,j}}},
 $$
 
 Resampling whole days preserves within-day patterns but breaks multi-day
-trends. The scenario pass rate is advisory: it neither estimates a calibrated
-probability of future success nor changes the exported objective.
+trends. The same validation and selection rules apply to both models.
 
 ## Development
 
@@ -203,7 +243,7 @@ probability of future success nor changes the exported objective.
 go test ./...
 go vet ./...
 # Optional integration check with Prophet installed:
-TEST_PROPHET=1 go test -count=1 ./internal/prophet
+TEST_PROPHET=1 go test -count=1 ./...
 # Optional integration check with Sloth on PATH:
 SLOTH_BIN=sloth go test -count=1 ./...
 ```
