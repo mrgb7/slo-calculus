@@ -31,6 +31,41 @@ sloth generate -i sloth.yaml -o rules.yaml
 Reports go to stderr. `generate` writes YAML to stdout unless `-output`
 names a new file. Sloth is only needed to turn that YAML into rules.
 
+## Architecture
+
+`analyze` and `generate` share the same pipeline. The CLI runs it once per
+SLI. `generate` writes a single Sloth definition after every SLI has a target.
+
+```mermaid
+flowchart TD
+    YAML[Service YAML] --> Config[Validate configuration]
+    Config -->|PromQL templates| Collector[Collect error and total rates]
+    Collector -->|Range queries| API[(Prometheus-compatible API)]
+    API -->|Five-minute samples| Collector
+    Collector --> Days[Pair samples and check daily coverage]
+    Days --> Backtest[Backtest rolling 30-day windows]
+    Days -.->|Optional -forecast| Bootstrap[Resample whole days]
+    Backtest --> Target[Select objective]
+    Target --> Report[CLI report]
+    Bootstrap -.->|Scenario pass rates| Report
+    Config -->|Original PromQL templates| Export[Sloth exporter]
+    Target -->|generate only| Export
+    Export --> Spec[Sloth YAML]
+    Spec -->|External Sloth CLI| Rules[Prometheus recording and alerting rules]
+```
+
+The collector substitutes `5m` for `{{.window}}` only when querying Prometheus.
+The exporter keeps the original placeholder so Sloth can generate rules for
+multiple windows. Forecasts feed the report only.
+
+| Component | Responsibility |
+| --- | --- |
+| [`main.go`](main.go) | Parse flags, coordinate each SLI, and write reports and output. |
+| [`internal/config`](internal/config) | Validate service metadata and query templates. |
+| [`internal/prometheus`](internal/prometheus) | Fetch paired rates and summarize error ratios by UTC day. |
+| [`internal/analysis`](internal/analysis) | Check coverage, backtest candidates, select targets, and run optional simulations without network access. |
+| [`internal/sloth`](internal/sloth) | Combine selected targets with the original queries in a `prometheus/v1` definition. |
+
 ## How the recommendation works
 
 1. Read the last 180 complete UTC days by default (`-days` accepts 60–730).
@@ -57,12 +92,6 @@ new incidents or multi-day correlations. It is not a calibrated probability
 and does not change the exported target. Historical windows overlap too.
 
 ## Development
-
-- `main.go` — commands and reporting
-- `internal/config` — input schema and validation
-- `internal/prometheus` — HTTP API and paired observations
-- `internal/analysis` — rolling windows, policy and bootstrap simulation
-- `internal/sloth` — YAML export preserving the original PromQL
 
 ```sh
 go test ./...
