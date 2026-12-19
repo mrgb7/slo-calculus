@@ -84,12 +84,82 @@ multiple windows. Forecasts feed the report only.
    are starting heuristics. If any SLI has insufficient data or no eligible
    candidate, no specification is emitted.
 
-`-forecast` adds a reproducible scenario check: resample 30 whole days with
-replacement 10,000 times and report the fraction meeting each objective.
-For example, one outage yesterday may affect only one historical window,
-but appear in many simulated months. The simulation does not model trends,
-new incidents or multi-day correlations. It is not a calibrated probability
-and does not change the exported target. Historical windows overlap too.
+## Mathematics
+
+The CLI displays objectives as percentages, so $p=99.9$ means a 99.9% SLO.
+The equations below express error ratios, attainment, and budget use as
+fractions: $0.40$ means 40%.
+
+### From PromQL samples to a rolling SLI
+
+At five-minute timestamp $t$, let $e_t$ and $q_t$ be the error and total
+rates. For each UTC day $d$, let $V_d$ contain the valid paired timestamps.
+There are 288 possible samples per day. The collector stores two numbers:
+
+$$
+n_d = |V_d|, \qquad s_d = \sum_{t \in V_d} \frac{e_t}{q_t}
+$$
+
+Every day must satisfy $n_d / 288 \ge 0.99$, so at least **286 samples**
+must be valid. A zero total rate contributes no sample. A negative rate or
+an error rate above the total stops the analysis.
+
+With $D$ days of history there are $N=D-29$ overlapping 30-day windows.
+For a window starting on day $i$, the error ratio and SLI are:
+
+$$
+R_i = \frac{\sum_{d=i}^{i+29} s_d}{\sum_{d=i}^{i+29} n_d},
+\qquad \mathrm{SLI}_i = 1-R_i
+$$
+
+Each valid five-minute interval has equal weight. For example, intervals
+with 1 error in 10 requests and 0 in 990 average to a 5% error ratio.
+Pooling the requests instead would give 0.1%.
+
+### Which objective qualifies?
+
+For candidate $p$, the error budget is $B(p)=(100-p)/100$. The report
+shows **attainment** $A(p)$ and **mean budget use** $U(p)$:
+
+$$
+A(p)=\frac{1}{N}\sum_{i=1}^{N}\mathbf{1}[R_i \le B(p)],
+\qquad
+U(p)=\frac{1}{N}\sum_{i=1}^{N}\frac{R_i}{B(p)}
+$$
+
+The indicator is 1 when the window passes and 0 otherwise. Budget use
+can exceed 100%. Given the candidate list $C$ above and minimum attainment
+$a$ (default $0.95$), the recommendation is:
+
+$$
+p^* = \max \{p \in C : A(p) \ge a \text{ and } U(p) \le 0.70\}
+$$
+
+**Worked example.** Suppose all 31 windows in a 60-day history have an
+error ratio of 0.04%. Both 99.9% and 99.95% pass every window, but only
+one leaves enough budget under the default policy.
+
+| Objective | Error budget | Attainment | Mean budget use | Result |
+| --- | ---: | ---: | ---: | --- |
+| 99.9% | 0.10% | 100% | 0.04 / 0.10 = 40% | Recommended |
+| 99.95% | 0.05% | 100% | 0.04 / 0.05 = 80% | Above 70% limit |
+| 99.99% | 0.01% | 0% | 0.04 / 0.01 = 400% | Fails both limits |
+
+### Optional bootstrap scenarios
+
+With `-forecast`, each scenario $b$ draws 30 day indices $d_{b,j}$ uniformly
+with replacement from the observed days. The report shows the fraction of
+$M=10{,}000$ simulated months that pass:
+
+$$
+R_b^* = \frac{\sum_{j=1}^{30} s_{d_{b,j}}}{\sum_{j=1}^{30} n_{d_{b,j}}},
+\qquad
+\mathrm{ScenarioPass}(p) = \frac{1}{M}\sum_{b=1}^{M}\mathbf{1}[R_b^* \le B(p)]
+$$
+
+Resampling whole days preserves within-day patterns but breaks multi-day
+trends. The scenario pass rate is advisory: it neither estimates a calibrated
+probability of future success nor changes the exported objective.
 
 ## Development
 
