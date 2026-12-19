@@ -45,6 +45,9 @@ func TestGenerate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v: %s", err, report.String())
 	}
+	if !strings.Contains(report.String(), "payment-service") || strings.Contains(out.String(), "payment-service") {
+		t.Fatal("dependencies should appear only in the report")
+	}
 	for _, want := range []string{"objective: 99.9\n", "objective: 99\n", "[{{.window}}]", "version: prometheus/v1"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing %s in %s", want, out.String())

@@ -3,6 +3,16 @@ prometheus:
   url: http://localhost:9090
 labels:
   owner: checkout-team
+dependencies:
+  - service: payment-service
+    type: hard
+    journey: complete-purchase
+  - service: recommendations
+    type: soft
+    journey: preview-cart
+  - service: notification-service
+    type: asynchronous
+    journey: complete-purchase
 slis:
   - name: availability
     description: HTTP responses without a 5xx status

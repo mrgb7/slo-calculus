@@ -31,6 +31,50 @@ sloth generate -i sloth.yaml -o rules.yaml
 Reports go to stderr. `generate` writes YAML to stdout unless `-output`
 names a new file. Sloth is only needed to turn that YAML into rules.
 
+## Static dependencies
+
+The service YAML is the source of truth for direct downstream dependencies.
+You can use traces to prepare this list outside the CLI. For each journey,
+identify distinct downstream services called by your service and check what
+happens when each call fails. Use `unknown` when the trace shows a call but
+doesn't establish whether the user journey requires it.
+
+Add this optional top-level section alongside `slis`:
+
+```yaml
+dependencies:
+  - service: payment-service
+    type: hard
+    journey: complete-purchase
+  - service: notification-service
+    type: asynchronous
+    journey: complete-purchase
+```
+
+Inspect the [complete example](examples/checkout.yaml) offline:
+
+```sh
+./slo-calculus dependencies --input examples/checkout.yaml
+```
+
+`service` and `type` are required for each entry. `journey` is optional.
+Use one entry per downstream service and journey. Names start with a letter
+or digit and can include dots, underscores and hyphens.
+
+| Type | Meaning for this journey |
+| --- | --- |
+| `hard` | Success requires the downstream operation. |
+| `soft` | The journey can succeed with degraded functionality. |
+| `asynchronous` | The work completes separately. |
+| `redundant` | An alternative provider can handle the operation. |
+| `cached` | A cached response can satisfy the request. |
+| `conditional` | Only some requests require the call. |
+| `unknown` | The relationship is known but its impact is unverified. |
+
+`analyze` and `generate` show the configured relationships in the report.
+They do not query traces, infer availability from dependency types, or
+include these fields in Sloth YAML. Existing configs without this section work as before.
+
 ## Forecasting
 
 Starting in v0.2.0, `--forecast` uses **Prophet**. Install it once in a
@@ -77,6 +121,7 @@ SLI. `generate` writes a single Sloth definition after every SLI has a target.
 flowchart TD
     YAML[Service YAML] --> Config[Validate configuration]
     Config -->|PromQL templates| Collector[Collect error and total rates]
+    Config -->|Static dependencies| Report
     Collector -->|Range queries| API[(Prometheus-compatible API)]
     API -->|Five-minute samples| Collector
     Collector --> Days[Pair samples and check daily coverage]

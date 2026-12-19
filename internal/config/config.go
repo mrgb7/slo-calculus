@@ -24,10 +24,11 @@ type SLI struct {
 }
 
 type Service struct {
-	Service    string
-	Labels     map[string]string `yaml:"labels,omitempty"`
-	Prometheus struct{ URL string }
-	SLIs       []SLI `yaml:"slis"`
+	Service      string
+	Labels       map[string]string `yaml:"labels,omitempty"`
+	Prometheus   struct{ URL string }
+	SLIs         []SLI        `yaml:"slis"`
+	Dependencies []Dependency `yaml:"dependencies,omitempty"`
 }
 
 var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]*$`)
@@ -52,5 +53,5 @@ func Read(r io.Reader) (Service, error) {
 			return c, fmt.Errorf("%s: both queries must contain %s", s.Name, Window)
 		}
 	}
-	return c, nil
+	return c, validateDependencies(c)
 }

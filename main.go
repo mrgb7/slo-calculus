@@ -30,14 +30,18 @@ func main() {
 func run(ctx context.Context, args []string, out, report io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		fmt.Fprintln(out, "SLO Calculus\nUsage: slo-calculus analyze|generate -input service.yaml [-days 180] [-forecast] [-output sloth.yaml]")
+		fmt.Fprintln(out, "       slo-calculus dependencies -input service.yaml")
 		return nil
 	}
 	if args[0] == "--version" {
-		fmt.Fprintln(out, "SLO Calculus v0.3.0")
+		fmt.Fprintln(out, "SLO Calculus v0.4.0")
 		return nil
 	}
+	if args[0] == "dependencies" {
+		return dependencies(args[1:], out, report)
+	}
 	if args[0] != "analyze" && args[0] != "generate" {
-		return fmt.Errorf("expected analyze or generate")
+		return fmt.Errorf("expected analyze, generate or dependencies")
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	f.SetOutput(report)
@@ -116,6 +120,9 @@ type forecastPolicy struct {
 func analyze(ctx context.Context, c config.Service, days int, minimum float64, policy forecastPolicy, report io.Writer) (map[string]float64, error) {
 	end := time.Now().UTC().Truncate(24 * time.Hour)
 	fmt.Fprintf(report, "%s: %d days ending %s UTC\n", c.Service, days, end.Format(time.DateOnly))
+	if len(c.Dependencies) > 0 {
+		printDependencies(report, c)
+	}
 	targets := map[string]float64{}
 	for _, s := range c.SLIs {
 		history, err := prometheus.Collect(ctx, c.Prometheus.URL, s.Events, end.Unix(), days)
