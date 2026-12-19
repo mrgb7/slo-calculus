@@ -29,12 +29,12 @@ func main() {
 
 func run(ctx context.Context, args []string, out, report io.Writer) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(out, "SLO Calculus\nUsage: slo-calculus analyze|generate -input service.yaml [-days 180] [-forecast] [-output sloth.yaml]")
+		fmt.Fprintln(out, "SLO Calculus\nUsage: slo-calculus analyze|generate -input service.yaml [-days 180] [-forecast] [-dependency-aware] [-output sloth.yaml]")
 		fmt.Fprintln(out, "       slo-calculus dependencies -input service.yaml")
 		return nil
 	}
 	if args[0] == "--version" {
-		fmt.Fprintln(out, "SLO Calculus v0.4.0")
+		fmt.Fprintln(out, "SLO Calculus v0.5.0")
 		return nil
 	}
 	if args[0] == "dependencies" {
@@ -53,6 +53,8 @@ func run(ctx context.Context, args []string, out, report io.Writer) error {
 	forecastMin := f.Float64("forecast-attainment", 95, "minimum validated forecast pass percentage")
 	model := f.String("model", "", "enable forecasting with prophet or bootstrap")
 	minimum := f.Float64("attainment", 95, "minimum historical attainment percent")
+	aware := f.Bool("dependency-aware", false, "cap targets at the lowest direct hard dependency recommendation")
+	journey := f.String("journey", "", "select a journey for --dependency-aware")
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -89,7 +91,18 @@ func run(ctx context.Context, args []string, out, report io.Writer) error {
 			*model = "prophet"
 		}
 	})
-	targets, err := analyze(ctx, c, *days, *minimum/100, forecastPolicy{*model, *forecastMin / 100}, report)
+	if *journey != "" && !*aware {
+		return fmt.Errorf("--journey requires --dependency-aware")
+	}
+	settings := analysisSettings{days: *days, minimum: *minimum / 100, policy: forecastPolicy{*model, *forecastMin / 100}, end: time.Now().UTC().Truncate(24 * time.Hour)}
+	var caps map[string]float64
+	if *aware {
+		caps, err = settings.dependencyCaps(ctx, c, *input, *journey, report)
+		if err != nil {
+			return err
+		}
+	}
+	targets, err := settings.analyze(ctx, c, caps, report)
 	if err != nil || args[0] == "analyze" {
 		return err
 	}
@@ -117,10 +130,17 @@ type forecastPolicy struct {
 	minimum float64
 }
 
-func analyze(ctx context.Context, c config.Service, days int, minimum float64, policy forecastPolicy, report io.Writer) (map[string]float64, error) {
-	end := time.Now().UTC().Truncate(24 * time.Hour)
+type analysisSettings struct {
+	days    int
+	minimum float64
+	policy  forecastPolicy
+	end     time.Time
+}
+
+func (a analysisSettings) analyze(ctx context.Context, c config.Service, caps map[string]float64, report io.Writer) (map[string]float64, error) {
+	days, minimum, policy, end := a.days, a.minimum, a.policy, a.end
 	fmt.Fprintf(report, "%s: %d days ending %s UTC\n", c.Service, days, end.Format(time.DateOnly))
-	if len(c.Dependencies) > 0 {
+	if len(c.Dependencies) > 0 && caps == nil {
 		printDependencies(report, c)
 	}
 	targets := map[string]float64{}
@@ -138,6 +158,11 @@ func analyze(ctx context.Context, c config.Service, days int, minimum float64, p
 		}
 		if policy.model != "" {
 			err = policy.apply(ctx, history, end, &result, report)
+		}
+		if limit, ok := caps[s.Name]; ok && err == nil {
+			base := result.Recommended
+			result.Recommended = min(base, limit)
+			fmt.Fprintf(report, "%s: standalone %g%% | hard dependency policy cap %g%% | final %g%%\n", s.Name, base, limit, result.Recommended)
 		}
 		if err == nil || result.Recommended == 0 {
 			printReport(report, s.Name, result, minimum, policy.model != "")

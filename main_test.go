@@ -63,6 +63,35 @@ func TestGenerate(t *testing.T) {
 			t.Fatalf("Sloth: %v %s", err, rules)
 		}
 	}
+	t.Run("dependency policy caps export", func(t *testing.T) {
+		dir := t.TempDir()
+		write := func(name, content string) string {
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}
+		const indicator = `
+slis:
+  - name: availability
+    events:
+      error_query: 'sum(rate(errors{code=~"5.."}[{{.window}}]))'
+      total_query: 'sum(rate(total[{{.window}}]))'
+`
+		input := write("service.yaml", `service: checkout
+dependencies:
+  - {service: payment, type: hard, config: payment.yaml, journey: purchase}
+  - {service: other, type: hard, journey: preview}
+  - {service: notification, type: soft}
+`+indicator)
+		write("payment.yaml", "service: payment\n"+strings.Replace(indicator, "errors", "errors_bucket", 1))
+		var output, log bytes.Buffer
+		err := run(context.Background(), []string{"generate", "--input", input, "--prometheus-url", server.URL, "--days", "60", "--dependency-aware", "--journey", "purchase"}, &output, &log)
+		if err != nil || !strings.Contains(log.String(), "standalone 99.9%") || !strings.Contains(output.String(), "objective: 99\n") || strings.Contains(output.String(), "errors_bucket") {
+			t.Fatalf("%v\n%s\n%s", err, log.String(), output.String())
+		}
+	})
 }
 
 func TestHybridProphetExport(t *testing.T) {

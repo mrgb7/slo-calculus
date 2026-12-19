@@ -11,6 +11,7 @@ type Dependency struct {
 	Service string
 	Type    string
 	Journey string `yaml:"journey,omitempty"`
+	Config  string `yaml:"config,omitempty"`
 }
 
 var dependencyName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)

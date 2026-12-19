@@ -75,6 +75,36 @@ or digit and can include dots, underscores and hyphens.
 They do not query traces, infer availability from dependency types, or
 include these fields in Sloth YAML. Existing configs without this section work as before.
 
+### Dependency-aware recommendations
+
+Opt in with `--dependency-aware`. For each direct hard dependency, add
+`config` pointing to its service YAML relative to the parent file:
+
+```yaml
+dependencies:
+  - {service: payment-service, type: hard, journey: complete-purchase, config: payment.yaml}
+  - {service: inventory-service, type: hard, journey: complete-purchase, config: inventory.yaml}
+```
+
+```sh
+slo-calculus analyze --input checkout.yaml --dependency-aware --journey complete-purchase
+slo-calculus generate --input checkout.yaml --dependency-aware --journey complete-purchase --output sloth.yaml
+```
+
+For each parent SLI the final objective is the minimum of the standalone
+target and the matching hard dependencies' recommended targets. This is
+an optional policy, not a measured end-to-end reliability bound. Use
+equivalent SLI definitions: matching names alone cannot verify semantics.
+Only the parent's queries are exported.
+
+The CLI uses the parent endpoint, time window and forecast settings for
+all queries. Each child file must identify the expected service and have
+an SLI with the same name for every parent SLI. The CLI stops on missing
+measurements or unmatched SLIs. Only direct hard dependencies participate.
+Unscoped hard dependencies always apply. Select `--journey` when several
+hard dependency journeys exist. This filters dependency entries, not PromQL;
+scope the queries themselves to the relevant traffic.
+
 ## Forecasting
 
 Starting in v0.2.0, `--forecast` uses **Prophet**. Install it once in a
