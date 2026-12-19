@@ -479,7 +479,6 @@ These are engineering choices, not thresholds prescribed by the references.
 | Simulation | Use 10,000 resampled months with a fixed seed. | [Bootstrap](internal/analysis/bootstrap.go) |
 | Dependency cap | Minimum of parent, direct hard dependencies and optional joint target. | [Dependency selection](dependencies.go) · [Final target](main.go) |
 
-PDF source: `Implementing Service Level Objectives A Practical Guide to SLIs, SLOs, and Error Budgets (Alex Hidalgo) (z-library.sk, 1lib.sk, z-lib.sk).pdf`.
 
 ## Development
 
