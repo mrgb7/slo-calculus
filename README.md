@@ -187,22 +187,22 @@ one leaves enough budget under the default policy.
 
 ### Forecast validation and hybrid objective
 
-For predicted monthly error ratios $X_1,\ldots,X_M$ and the observed
-holdout ratio $y$, each fold scores the entire forecast distribution:
+For each 30-day holdout, the continuous ranked probability score (CRPS)
+compares the error ratio predicted by each of the M forecast paths with
+the observed error ratio (y). Lower scores are better.
 
-$$
-\mathrm{CRPS} = \frac{1}{M}\sum_i |X_i-y|
-- \frac{1}{2M^2}\sum_i\sum_j |X_i-X_j|
-$$
+```math
+\mathrm{CRPS} = \frac{1}{M}\sum_{i=1}^{M} |X_i-y| - \frac{1}{2M^2}\sum_{i=1}^{M}\sum_{j=1}^{M} |X_i-X_j|
+```
 
 A single baseline prediction scores its absolute error. Beating the
 baseline is a screening rule, not evidence that tail probabilities are
 calibrated. With validation passed, the hybrid rule adds one constraint
 to the historical selection, using forecast pass threshold $f$:
 
-$$
+```math
 p^* = \max \{p \in C : A(p) \ge a,\ U(p) \le 0.70,\ \mathrm{ScenarioPass}(p) \ge f\}
-$$
+```
 
 ### Prophet forecast
 
