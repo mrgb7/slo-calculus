@@ -77,6 +77,20 @@ include these fields in Sloth YAML. Existing configs without this section work a
 
 ### Dependency-aware recommendations
 
+**A user journey can be no more reliable than its least reliable hard
+dependency.** Alex Hidalgo states the rule in “Hard dependencies”:
+
+> If the reliability of your service directly depends on the reliability of another service, your service cannot be any more reliable than that one is.
+
+— Alex Hidalgo, *Implementing Service Level Objectives*, Chapter 4,
+“Choosing Good Service Level Objectives,” p. 50 (PDF p. 75).
+
+Ask **can this journey still succeed if the dependency fails?** If checkout
+requires payment authorization, payment is a hard dependency. If a second
+provider can authorize the payment, the authorization step is still required,
+but neither provider alone is hard. Measure the outcome from checkout's
+perspective, including retries and fallback.
+
 Opt in with `--dependency-aware`. For each direct hard dependency, add
 `config` pointing to its service YAML relative to the parent file:
 
@@ -91,11 +105,9 @@ slo-calculus analyze --input checkout.yaml --dependency-aware --journey complete
 slo-calculus generate --input checkout.yaml --dependency-aware --journey complete-purchase --output sloth.yaml
 ```
 
-For each parent SLI the final objective is the minimum of the standalone
-target and the matching hard dependencies' recommended targets. This is
-an optional policy, not a measured end-to-end reliability bound. Use
-equivalent SLI definitions: matching names alone cannot verify semantics.
-Only the parent's queries are exported.
+The [hard dependency rule](#hard-dependency-rule) caps the standalone target
+at the lowest matching hard dependency target. Use equivalent SLI definitions:
+matching names alone cannot verify semantics. Only the parent's queries are exported.
 
 The CLI uses the parent endpoint, time window and forecast settings for
 all queries. Each child file must identify the expected service and have
@@ -144,26 +156,31 @@ candidate passes. Review any reduction against user requirements.
 
 ## Architecture
 
-`analyze` and `generate` share the same pipeline. The CLI runs it once per
-SLI. `generate` writes a single Sloth definition after every SLI has a target.
+`analyze` and `generate` share the same pipeline. With `--dependency-aware`,
+the CLI runs the same analysis for the parent and each direct hard dependency,
+then applies the cap before reporting or exporting the parent's objectives.
 
 ```mermaid
 flowchart TD
     YAML[Service YAML] --> Config[Validate configuration]
-    Config -->|PromQL templates| Collector[Collect error and total rates]
-    Config -->|Static dependencies| Report
+    Config -->|Parent queries| Collector[Collect error and total rates]
+    Config -.->|Dependency-aware mode| Hard[Select direct hard dependencies by journey]
+    Hard -->|Matching SLI queries from child YAML| Collector
     Collector -->|Range queries| API[(Prometheus-compatible API)]
     API -->|Five-minute samples| Collector
     Collector --> Days[Pair samples and check daily coverage]
     Days --> Backtest[Backtest rolling 30-day windows]
     Days -.->|Optional forecast| Forecast[Prophet or day bootstrap]
-    Backtest --> Target[Select objective]
-    Target --> Report[CLI report]
+    Backtest --> Target[Select standalone target per service and SLI]
+    Target -->|Parent target| Final[Apply hard dependency cap if enabled]
+    Target -.->|Hard dependency targets| Cap[Minimum target per matching SLI]
+    Cap --> Final
+    Final --> Report[CLI report]
     Forecast -.->|Scenario pass rates| Report
     Forecast --> Validation[Walk-forward comparison with persistence]
     Validation -->|Only if validated| Target
-    Config -->|Original PromQL templates| Export[Sloth exporter]
-    Target -->|generate only| Export
+    Config -->|Original parent PromQL templates| Export[Sloth exporter]
+    Final -->|generate only| Export
     Export --> Spec[Sloth YAML]
     Spec -->|External Sloth CLI| Rules[Prometheus recording and alerting rules]
 ```
@@ -175,6 +192,7 @@ multiple windows.
 | Component | Responsibility |
 | --- | --- |
 | [`main.go`](main.go) | Parse flags, coordinate each SLI, and write reports and output. |
+| [`dependencies.go`](dependencies.go) | Select direct hard dependencies, match SLIs, and compute the policy cap. |
 | [`internal/config`](internal/config) | Validate service metadata and query templates. |
 | [`internal/prometheus`](internal/prometheus) | Fetch paired rates and summarize error ratios by UTC day. |
 | [`internal/analysis`](internal/analysis) | Check coverage, backtest candidates, select targets, and run optional simulations without network access. |
@@ -195,9 +213,14 @@ multiple windows.
    when its error ratio fits the budget `1 - objective/100`. Budget use is
    the error ratio divided by that budget.
 4. Choose the highest candidate passing at least 95% of windows (change with
-   `-attainment 90`) and consuming at most 70% of budget on average. These
-   are starting heuristics. If any SLI has insufficient data or no eligible
-   candidate, no specification is emitted.
+   `-attainment 90`) and consuming at most 70% of budget on average. When
+   forecasting is enabled and validated, also require the forecast pass rate.
+5. With `--dependency-aware`, cap that result at the lowest matching direct
+   hard dependency target. If any required SLI has insufficient data or no
+   eligible candidate, no specification is emitted.
+
+See [Sources and policy choices](#sources-and-policy-choices) for the origin
+of each calculation and the defaults chosen by this project.
 
 ## Mathematics
 
@@ -279,6 +302,38 @@ to the historical selection, using forecast pass threshold $f$:
 p^* = \max \{p \in C : A(p) \ge a,\ U(p) \le 0.70,\ \mathrm{ScenarioPass}(p) \ge f\}
 ```
 
+### Hard dependency rule
+
+For the same set of eligible journey attempts, let $J$ mean the journey
+succeeds and $D_i$ mean required operation $i$ succeeds. If every success
+requires all operations in the nonempty set $H$, then:
+
+```math
+J \subseteq \bigcap_{i \in H} D_i \quad\Longrightarrow\quad P(J) \le P\left(\bigcap_{i \in H} D_i\right) \le \min_{i \in H} P(D_i)
+```
+
+This upper bound requires no independence assumption. If payment and
+inventory each fail on different purchases, checkout can be less reliable
+than either one. Counting every retry as a separate purchase would also
+break the shared denominator.
+
+**CLI policy.** SLO Calculus compares recommended objectives, not measured
+joint probabilities. For each SLI, let $T_s$ be the parent's standalone
+target and $T_i$ the standalone target of direct hard dependency $i$:
+
+```math
+T_{\mathrm{final}} = \min\left(T_s,\ \min_{i \in H} T_i\right)
+```
+
+| Checkout standalone | Payment | Inventory | Final checkout target |
+| ---: | ---: | ---: | ---: |
+| 99.90% | 99.95% | 99.95% | **99.90%** |
+| 99.95% | 99.90% | 99.99% | **99.90%** |
+
+The cap never raises a target. A published dependency SLO is not a ceiling
+on its actual performance. Keep measuring the journey directly: for example,
+a slow 5xx from payment need not produce a slow 5xx from checkout.
+
 ### Prophet forecast
 
 Prophet fits the daily error ratio $y_d=s_d/n_d$ as a piecewise linear
@@ -311,6 +366,43 @@ $$
 
 Resampling whole days preserves within-day patterns but breaks multi-day
 trends. The same validation and selection rules apply to both models.
+
+## Sources and policy choices
+
+**The references explain the methods. SLO Calculus chooses the thresholds.**
+The recommended target estimates what the service can sustain. Deciding
+whether that target meets user needs requires product and engineering input.
+
+### Mathematical and engineering references
+
+Book citations below refer to Alex Hidalgo, *Implementing Service Level
+Objectives: A Practical Guide to SLIs, SLOs, and Error Budgets* (O'Reilly).
+PDF pages use the file's 1-based page numbers.
+
+| Calculation | Source and what it supports |
+| --- | --- |
+| [Rolling SLI](#from-promql-samples-to-a-rolling-sli) | Hidalgo, Ch. 4, PDF pp. 81–88, on historical performance and measurement resolution; Ch. 5, PDF pp. 108–111, on window choice. [Sloth's generated rules](https://sloth.dev/examples/default/getting-started/) show the 30-day average of five-minute error ratios that the CLI approximates. |
+| [Error budget and budget use](#which-objective-qualifies) | Hidalgo, Ch. 5, PDF pp. 107–108, illustrates allowed versus observed bad events. The [Google SRE Workbook, “Alerting on SLOs”](https://sre.google/workbook/alerting-on-slos/) defines burn rate relative to the allowed error rate. The CLI averages this ratio across its rolling windows. |
+| [Hard dependencies](#hard-dependency-rule) | Hidalgo, Ch. 4, “Service Dependencies,” PDF pp. 74–76. The inequality follows from probability monotonicity: if success of A requires success of B, then every A success is also a B success. Applying a minimum to *recommended targets* is a project policy. |
+| [Walk-forward validation](#forecast-validation-and-hybrid-objective) | Hyndman and Athanasopoulos, *Forecasting: Principles and Practice*, 3rd ed., [time series cross-validation](https://otexts.com/fpp3/tscv.html) and [naïve forecasts](https://otexts.com/fpp3/simple-methods.html). Each fold trains only on earlier observations. |
+| [CRPS](#forecast-validation-and-hybrid-objective) | Gneiting and Raftery (2007), [Strictly Proper Scoring Rules, Prediction, and Estimation](https://doi.org/10.1198/016214506000001437). The CLI uses the lower-is-better [ensemble CRPS formula](https://scoringrules.readthedocs.io/en/latest/generated/scoringrules.crps_ensemble.html), replacing expectations with averages over equally weighted paths. |
+| [Prophet](#prophet-forecast) | Taylor and Letham (2018), [Forecasting at Scale](https://doi.org/10.1080/00031305.2017.1380080), and Prophet's [uncertainty documentation](https://facebook.github.io/prophet/docs/uncertainty_intervals.html) describe the trend, seasonality and predictive uncertainty model. |
+| [Day bootstrap](#bootstrap-alternative) | Hyndman and Athanasopoulos, [bootstrapping and bagging](https://otexts.com/fpp3/bootstrap.html), describe resampling contiguous blocks. The CLI uses a simplified variant that resamples whole UTC days directly. |
+
+### SLO Calculus defaults
+
+These are engineering choices, not thresholds prescribed by the references.
+
+| Rule | Default and rationale | Implementation |
+| --- | --- | --- |
+| Data quality | Require 99% valid samples each day so gaps cannot silently look like reliable operation. | [Rolling windows](internal/analysis/analysis.go) |
+| Historical selection | Test a fixed candidate list. Require 95% window attainment (`--attainment`) and at most 70% mean budget use, leaving 30% average headroom. Choose the highest passing candidate. | [Historical policy](internal/analysis/analysis.go) |
+| Forecast validation | Require 3–6 non-overlapping 30-day holdouts and lower mean CRPS than repeating the previous month's error ratio. Otherwise keep historical selection. | [Validation](internal/analysis/hybrid.go) |
+| Forecast selection | Require 95% of paths to pass (`--forecast-attainment`). This is a risk preference, not a 95% confidence guarantee. | [Hybrid policy](internal/analysis/hybrid.go) |
+| Simulation | Use 2,000 Prophet paths or 10,000 resampled months. Clip Prophet's daily error ratios to the valid range before averaging. | [Prophet](internal/prophet/model.py) · [Bootstrap](internal/analysis/bootstrap.go) |
+| Dependency cap | With `--dependency-aware`, use the minimum of the parent and direct hard dependency targets. | [Dependency selection](dependencies.go) · [Final target](main.go) |
+
+PDF source: `Implementing Service Level Objectives A Practical Guide to SLIs, SLOs, and Error Budgets (Alex Hidalgo) (z-library.sk, 1lib.sk, z-lib.sk).pdf`.
 
 ## Development
 
