@@ -399,6 +399,34 @@ For example, if each of two operations fails on 4 of 10,000 attempts and
 Independence estimates 99.920016%. The parent is not multiplied in again:
 its own SLI already includes propagated failures.
 
+### Reproduce the overlap example
+
+The [reference tests](internal/analysis/reference_test.go) count individual
+outcomes for 10,000 attempts, varying overlap from zero to four while
+keeping each operation's failure count at four. The [CLI test](main_test.go)
+repeats the two-overlap case in every slot and verifies the exported target.
+Run both without a metrics backend:
+
+```sh
+go test -v -count=1 -run 'TestPurchaseOverlap|TestJointExport' ./...
+```
+
+| Two failures overlap | Joint success | Mean budget used at 99.9% | Joint target |
+| --- | ---: | ---: | ---: |
+| Measured: 6 unique failures | 99.940000% | 60.000% | 99.9% |
+| Independent: 7.9984 expected failures | 99.920016% | 79.984% | 99.5% |
+
+Both pass 99.9% in every window. The **70% mean budget policy** rules out
+99.9% only under independence. The lower target is a policy decision, not a
+mathematical consequence of the product rule. When the measured outcomes
+show overlapping failures inconsistent with independence, use measured mode.
+
+The CLI shows joint and parent tables separately. The headline success
+percentage averages all valid five-minute slots once. Mean budget use
+averages **rolling windows**, which give middle days more weight than days
+near the ends. For varying traffic and error rates, use the budget column
+rather than deriving it from the headline percentage.
+
 ### Day bootstrap
 
 With `--model bootstrap`, each scenario $b$ draws 30 day indices $d_{b,j}$ uniformly
@@ -412,8 +440,9 @@ R_b^* = \frac{\sum_{j=1}^{30} s_{d_{b,j}}}{\sum_{j=1}^{30} n_{d_{b,j}}},
 $$
 
 Resampling whole days preserves within-day patterns but breaks multi-day
-trends. The report uses sorted samples for the median and 5th–95th percentiles
-of simulated success. Pass rates describe scenarios, not calibrated probabilities.
+trends. The report linearly interpolates the sorted samples at zero-based
+index $(M-1)p$ for the median and 5th–95th percentiles of simulated success.
+Pass rates describe scenarios, not calibrated probabilities.
 
 ## Sources and policy choices
 
@@ -453,6 +482,9 @@ These are engineering choices, not thresholds prescribed by the references.
 PDF source: `Implementing Service Level Objectives A Practical Guide to SLIs, SLOs, and Error Budgets (Alex Hidalgo) (z-library.sk, 1lib.sk, z-lib.sk).pdf`.
 
 ## Development
+
+The reference tests also compare the optimized CRPS calculation to its
+literal double sum and recompute each rolling window from individual slots.
 
 ```sh
 go test ./...

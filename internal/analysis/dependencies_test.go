@@ -23,6 +23,11 @@ func TestJointAlignmentAndOverlap(t *testing.T) {
 	if _, err := JointErrors(children, u, a); err == nil {
 		t.Fatal("accepted inconsistent parent outcomes")
 	}
+	parent := append([]Sample(nil), u...)
+	parent[0].Total = 120
+	if _, err := JointErrors(children, u, parent); err == nil {
+		t.Fatal("accepted different parent denominator")
+	}
 	for _, invalid := range []Sample{{.29, 100}, {.51, 100}, {.35, 110}} {
 		u[0] = invalid
 		if _, err := JointErrors(children, u, u); err == nil {

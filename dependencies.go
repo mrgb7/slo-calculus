@@ -71,13 +71,14 @@ func (a analysisSettings) dependencyCaps(ctx context.Context, parent config.Serv
 			if err != nil {
 				return nil, fmt.Errorf("%s/%s: %w", d.Service, s.Name, err)
 			}
-			target, err := a.evaluateDependency(analysis.Daily(samples), report)
+			result, err := a.evaluateDependency(analysis.Daily(samples), report)
 			if err != nil {
 				return nil, fmt.Errorf("%s/%s: %w", d.Service, s.Name, err)
 			}
 			if mode != "cap" {
 				observations[s.Name] = append(observations[s.Name], samples)
 			}
+			target := result.Recommended
 			fmt.Fprintf(report, "Hard dependency %s / %s: %g%% (journey: %s)\n", d.Service, s.Name, target, d.Journey)
 			if old, ok := caps[s.Name]; !ok || target < old {
 				caps[s.Name] = target
@@ -111,7 +112,7 @@ func (a analysisSettings) dependencyCaps(ctx context.Context, parent config.Serv
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", s.Name, err)
 		}
-		target, err := a.evaluateDependency(history, report)
+		joint, err := a.evaluateDependency(history, report)
 		if err != nil {
 			return nil, fmt.Errorf("%s joint dependencies: %w", s.Name, err)
 		}
@@ -120,18 +121,20 @@ func (a analysisSettings) dependencyCaps(ctx context.Context, parent config.Serv
 			total.ErrorSum += day.ErrorSum
 			total.Samples += day.Samples
 		}
-		fmt.Fprintf(report, "%s: joint hard dependency success (%s) %.5f%% | joint target %g%% | individual cap %g%%\n", s.Name, mode, 100*(1-total.ErrorSum/float64(total.Samples)), target, caps[s.Name])
-		caps[s.Name] = min(caps[s.Name], target)
+		fmt.Fprintf(report, "%s: joint hard dependency success (%s, time-weighted) %.5f%% | joint target %g%% | individual cap %g%%\n", s.Name, mode, 100*(1-total.ErrorSum/float64(total.Samples)), joint.Recommended, caps[s.Name])
+		printReport(report, "Joint dependencies / "+s.Name, joint, a.minimum, a.policy.enabled)
+		fmt.Fprintln(report)
+		caps[s.Name] = min(caps[s.Name], joint.Recommended)
 	}
 	return caps, nil
 }
 
-func (a analysisSettings) evaluateDependency(history []analysis.Day, report io.Writer) (float64, error) {
+func (a analysisSettings) evaluateDependency(history []analysis.Day, report io.Writer) (analysis.Result, error) {
 	r, err := analysis.Evaluate(history, a.minimum)
 	if err == nil && a.policy.enabled {
 		err = a.policy.apply(history, &r, report)
 	}
-	return r.Recommended, err
+	return r, err
 }
 
 func dependencies(args []string, out, report io.Writer) error {

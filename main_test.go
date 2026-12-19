@@ -146,5 +146,19 @@ dependencies:
 		if err != nil || !strings.Contains(out.String(), "objective: "+want+"\n") || strings.Contains(out.String(), "union") || !strings.Contains(out.String(), "parent_errors") {
 			t.Fatalf("%s: %v\n%s\n%s", mode, err, report.String(), out.String())
 		}
+		budget := map[string]string{"independent": "79.98%", "measured": "60.00%"}[mode]
+		joint, _, ok := strings.Cut(report.String(), "checkout / availability:")
+		if !ok || !strings.Contains(joint, budget) {
+			t.Fatalf("missing joint budget %s: %s", budget, report.String())
+		}
+	}
+}
+
+func TestQuantile(t *testing.T) {
+	values := []float64{0, 1, 4, 10}
+	for p, want := range map[float64]float64{0: 0, .5: 2.5, 1: 10} {
+		if got := quantile(values, p); got != want {
+			t.Fatalf("quantile %g: %g != %g", p, got, want)
+		}
 	}
 }

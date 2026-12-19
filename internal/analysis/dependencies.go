@@ -48,13 +48,20 @@ slots:
 		if union != nil && (union[i].Total == 0 || parent[i].Total == 0) {
 			continue
 		}
+		// Check completeness first so missing slots are skipped regardless of
+		// the ordering of services in the configuration.
+		for _, child := range children {
+			if child[i].Total == 0 {
+				continue slots
+			}
+		}
+		if union != nil && math.Abs(parent[i].Total-union[i].Total) > 1e-6*parent[i].Total {
+			return nil, fmt.Errorf("slot %d: different parent and joint denominators", i)
+		}
 		success, largest, sum := 1.0, 0.0, 0.0
 		for _, child := range children {
 			s := child[i]
-			if s.Total == 0 {
-				continue slots
-			}
-			if union != nil && math.Abs(s.Total-union[i].Total) > 1e-6*union[i].Total {
+			if union != nil && math.Abs(s.Total-parent[i].Total) > 1e-6*parent[i].Total {
 				return nil, fmt.Errorf("slot %d: different journey denominators", i)
 			}
 			success *= 1 - s.Error

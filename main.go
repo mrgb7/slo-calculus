@@ -33,7 +33,7 @@ func run(ctx context.Context, args []string, out, report io.Writer) error {
 		return nil
 	}
 	if args[0] == "--version" {
-		fmt.Fprintln(out, "SLO Calculus v0.6.0")
+		fmt.Fprintln(out, "SLO Calculus v0.6.1")
 		return nil
 	}
 	if args[0] == "dependencies" {
@@ -172,7 +172,7 @@ func (a analysisSettings) analyze(ctx context.Context, c config.Service, caps ma
 			fmt.Fprintf(report, "%s: standalone %g%% | hard dependency policy cap %g%% | final %g%%\n", s.Name, base, limit, result.Recommended)
 		}
 		if err == nil || result.Recommended == 0 {
-			printReport(report, s.Name, result, minimum, policy.enabled)
+			printReport(report, c.Service+" / "+s.Name, result, minimum, policy.enabled)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", s.Name, err)
@@ -194,13 +194,23 @@ func (p forecastPolicy) apply(history []analysis.Day, result *analysis.Result, r
 	sort.Float64s(ratios)
 	n := len(ratios)
 	fmt.Fprintf(report, "bootstrap: holdouts=%d, mean CRPS %.8g vs baseline %.8g (lower is better)\n", validation.Folds, validation.ModelCRPS, validation.BaselineCRPS)
-	fmt.Fprintf(report, "%d paths, next 30-day SLI median %.5f%% (P05–P95 %.5f%%–%.5f%%)\n", n, 100*(1-ratios[n/2]), 100*(1-ratios[95*n/100]), 100*(1-ratios[5*n/100]))
+	fmt.Fprintf(report, "%d paths, next 30-day SLI median %.5f%% (P05–P95 %.5f%%–%.5f%%)\n", n, 100*(1-quantile(ratios, .5)), 100*(1-quantile(ratios, .95)), 100*(1-quantile(ratios, .05)))
 	if reason := validation.FallbackReason(); reason != "" {
 		fmt.Fprintf(report, "Historical fallback: %s. Forecast is advisory.\n", reason)
 	} else {
 		fmt.Fprintf(report, "Hybrid: historical target %g%%; require >= %g%% scenario pass.\n", result.Recommended, p.minimum*100)
 	}
 	return result.ApplyForecast(ratios, validation, p.minimum)
+}
+
+// quantile linearly interpolates between adjacent sorted observations (type 7).
+func quantile(sorted []float64, p float64) float64 {
+	position := p * float64(len(sorted)-1)
+	i := int(position)
+	if i == len(sorted)-1 {
+		return sorted[i]
+	}
+	return sorted[i] + (position-float64(i))*(sorted[i+1]-sorted[i])
 }
 
 func printReport(w io.Writer, name string, r analysis.Result, minimum float64, forecast bool) {
