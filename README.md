@@ -1,6 +1,6 @@
 # SLO Calculus
 
-Backtest PromQL indicators, compare candidate objectives, and export a
+Backtest PromQL indicators, calculate SLO targets, and export a
 [Sloth `prometheus/v1` definition](https://sloth.dev/specs/default/).
 The result estimates historical capability. Review it against customer needs
 before adopting it.
@@ -30,6 +30,27 @@ sloth generate -i sloth.yaml -o rules.yaml
 
 Reports go to stderr. `generate` writes YAML to stdout unless `-output`
 names a new file. Sloth is only needed to turn that YAML into rules.
+
+## Makefile quick start
+
+Run `make help` for targets and `make check` for tests and vet. With a
+single-node `victoria-metrics-prod` executable on PATH, run `make vm` in a
+separate terminal. Skip this step if VictoriaMetrics is already running on
+port 8428 with `-opentelemetry.usePrometheusNaming`.
+
+```sh
+# On an empty instance, seed 61 days ending today (requires opentelemetry-proto).
+make seed
+make analyze                 # Checkout availability and latency
+make cap                     # Apply payment and inventory caps
+make independent measured    # Compare purchase journey models
+make generate FLAGS=--dependency-aware OUTPUT=dist/checkout.yaml
+```
+
+`make import` instead loads both archived datasets with their original
+October–December 2026 timestamps. The CLI analyzes the most recent complete
+UTC days, so use `make seed` for current analysis. Override `INPUT`, `DAYS`
+(default 60), or `VM_URL` to analyze other services or endpoints.
 
 ## Static dependencies
 
@@ -179,8 +200,8 @@ selection is historical. `--forecast-attainment` also enables forecasting.
    generation fails. Model execution errors also stop generation.
 
 For example, if 99.9% passes the historical checks but only 80% of forecast
-paths, a validated model can lower the exported target to 99.5% if that
-candidate passes. Review any reduction against user requirements.
+paths, a validated model can lower the exported target to 99.89% if the
+95th percentile of forecast error is 0.11%.
 
 ## Architecture
 
@@ -239,10 +260,10 @@ multiple windows.
 2. Average five-minute error ratios in rolling 30-day windows ending daily.
    This approximates default Sloth time weighting, not a request-weighted
    event count. Different recording intervals or plugins can change results.
-3. Compare 90, 95, 99, 99.5, 99.9, 99.95, 99.99 and 99.999%. A window passes
+3. Calculate the required error budget directly from the data. A window passes
    when its error ratio fits the budget `1 - objective/100`. Budget use is
    the error ratio divided by that budget.
-4. Choose the highest candidate passing at least 95% of windows (change with
+4. Choose the highest objective passing at least 95% of windows (change with
    `-attainment 90`) and consuming at most 70% of budget on average. When
    forecasting is enabled and validated, also require the forecast pass rate.
 5. In dependency modes, cap that result at the lowest matching direct
@@ -297,20 +318,24 @@ U(p)=\frac{1}{N}\sum_{i=1}^{N}\frac{R_i}{B(p)}
 $$
 
 The indicator is 1 when the window passes and 0 otherwise. Budget use
-can exceed 100%. Given the candidate list $C$ above and minimum attainment
-$a$ (default $0.95$), the recommendation is:
+can exceed 100%. Sort the window error ratios in ascending order. For minimum
+attainment $a$ (default $0.95$), the required budget is the larger of the
+error ratio at one-based rank $\lceil aN\rceil$ and the mean divided by 0.70:
 
 $$
-p^* = \max \{p \in C : A(p) \ge a \text{ and } U(p) \le 0.70\}
+B_* = \max \left(R_{(\lceil aN\rceil)}, \frac{\bar R}{0.70}\right)
 $$
 
-**Worked example.** Suppose all 31 windows in a 60-day history have an
-error ratio of 0.04%. Both 99.9% and 99.95% pass every window, but only
-one leaves enough budget under the default policy.
+The target is $100(1-B_*)$ rounded down to six decimal places. Sloth
+requires a positive target below 100%, so perfect history yields 99.999999%.
+
+**Worked example.** If all 31 windows have 0.04% errors, the required
+budget is 0.04% / 0.70, giving a target of **99.942857%**.
 
 | Objective | Error budget | Attainment | Mean budget use | Result |
 | --- | ---: | ---: | ---: | --- |
-| 99.9% | 0.10% | 100% | 0.04 / 0.10 = 40% | Recommended |
+| 99.9% | 0.10% | 100% | 0.04 / 0.10 = 40% | Eligible |
+| 99.942857% | 0.057143% | 100% | ≈70% | Recommended |
 | 99.95% | 0.05% | 100% | 0.04 / 0.05 = 80% | Above 70% limit |
 | 99.99% | 0.01% | 0% | 0.04 / 0.01 = 400% | Fails both limits |
 
@@ -327,10 +352,11 @@ the observed error ratio (y). Lower scores are better.
 A single baseline prediction scores its absolute error. Beating the
 baseline is a screening rule, not evidence that tail probabilities are
 calibrated. With validation passed, the hybrid rule adds one constraint
-to the historical selection, using forecast pass threshold $f$:
+to the historical selection. For forecast pass threshold $f$, sort the
+$M$ forecast error ratios and increase the budget if needed before rounding:
 
 ```math
-p^* = \max \{p \in C : A(p) \ge a,\ U(p) \le 0.70,\ \mathrm{ScenarioPass}(p) \ge f\}
+B_{\mathrm{hybrid}} = \max(B_*, X_{(\lceil fM\rceil)})
 ```
 
 ### Hard dependency rule
@@ -413,8 +439,8 @@ go test -v -count=1 -run 'TestPurchaseOverlap|TestJointExport' ./...
 
 | Two failures overlap | Joint success | Mean budget used at 99.9% | Joint target |
 | --- | ---: | ---: | ---: |
-| Measured: 6 unique failures | 99.940000% | 60.000% | 99.9% |
-| Independent: 7.9984 expected failures | 99.920016% | 79.984% | 99.5% |
+| Measured: 6 unique failures | 99.940000% | 60.000% | 99.914285% |
+| Independent: 7.9984 expected failures | 99.920016% | 79.984% | 99.885737% |
 
 Both pass 99.9% in every window. The **70% mean budget policy** rules out
 99.9% only under independence. The lower target is a policy decision, not a
@@ -473,7 +499,7 @@ These are engineering choices, not thresholds prescribed by the references.
 | Rule | Default and rationale | Implementation |
 | --- | --- | --- |
 | Data quality | Require 99% valid samples each day so gaps cannot silently look like reliable operation. | [Rolling windows](internal/analysis/analysis.go) |
-| Historical selection | Test a fixed candidate list. Require 95% window attainment (`--attainment`) and at most 70% mean budget use, leaving 30% average headroom. Choose the highest passing candidate. | [Historical policy](internal/analysis/analysis.go) |
+| Historical selection | Calculate the highest target with 95% window attainment (`--attainment`) and at most 70% mean budget use, leaving 30% average headroom. | [Historical policy](internal/analysis/analysis.go) |
 | Forecast validation | Require 3–6 non-overlapping 30-day holdouts and lower mean CRPS than repeating the previous month's error ratio. Otherwise keep historical selection. | [Validation](internal/analysis/hybrid.go) |
 | Forecast selection | Require 95% of paths to pass (`--forecast-attainment`). This is a risk preference, not a 95% confidence guarantee. | [Hybrid policy](internal/analysis/hybrid.go) |
 | Simulation | Use 10,000 resampled months with a fixed seed. | [Bootstrap](internal/analysis/bootstrap.go) |
@@ -490,7 +516,14 @@ go test ./...
 go vet ./...
 # Optional integration check with Sloth on PATH:
 SLOTH_BIN=sloth go test -count=1 ./...
+# Optional integration check with a local single-node VictoriaMetrics binary:
+VICTORIAMETRICS_BIN=/path/to/victoria-metrics-prod go test -v -count=1 -run '^TestVictoriaMetrics$' .
 ```
 
-The integration test supplies a local mock Prometheus API and checks that
+The Sloth test supplies a local mock Prometheus API and checks that
 Sloth generates recording rules. Tested with Sloth v0.16.0.
+
+The VictoriaMetrics test starts a temporary loopback server, imports 60 days
+of synthetic counters, runs the checkout example's PromQL queries, and checks
+the exported availability and latency objectives. It stops the server and
+removes the test data on exit. Tested with VictoriaMetrics v1.158.0.

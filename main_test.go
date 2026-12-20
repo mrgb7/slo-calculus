@@ -47,7 +47,7 @@ func TestGenerate(t *testing.T) {
 	if !strings.Contains(report.String(), "payment-service") || strings.Contains(out.String(), "payment-service") {
 		t.Fatal("dependencies should appear only in the report")
 	}
-	for _, want := range []string{"objective: 99.9\n", "objective: 99\n", "[{{.window}}]", "version: prometheus/v1"} {
+	for _, want := range []string{"objective: 99.942857\n", "objective: 99.142857\n", "[{{.window}}]", "version: prometheus/v1"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing %s in %s", want, out.String())
 		}
@@ -87,7 +87,7 @@ dependencies:
 		write("payment.yaml", "service: payment\n"+strings.Replace(indicator, "errors", "errors_bucket", 1))
 		var output, log bytes.Buffer
 		err := run(context.Background(), []string{"generate", "--input", input, "--prometheus-url", server.URL, "--days", "60", "--dependency-aware", "--journey", "purchase"}, &output, &log)
-		if err != nil || !strings.Contains(log.String(), "standalone 99.9%") || !strings.Contains(output.String(), "objective: 99\n") || strings.Contains(output.String(), "errors_bucket") {
+		if err != nil || !strings.Contains(log.String(), "standalone 99.942857%") || !strings.Contains(output.String(), "objective: 99.142857\n") || strings.Contains(output.String(), "errors_bucket") {
 			t.Fatalf("%v\n%s\n%s", err, log.String(), output.String())
 		}
 	})
@@ -140,13 +140,13 @@ dependencies:
 			t.Fatal(err)
 		}
 	}
-	for mode, want := range map[string]string{"independent": "99.5", "measured": "99.9"} {
+	for mode, want := range map[string]string{"independent": "99.885737", "measured": "99.914285"} {
 		var out, report bytes.Buffer
 		err := run(context.Background(), []string{"generate", "--input", filepath.Join(dir, "checkout.yaml"), "--days", "60", "--prometheus-url", server.URL, "--dependency-mode", mode}, &out, &report)
 		if err != nil || !strings.Contains(out.String(), "objective: "+want+"\n") || strings.Contains(out.String(), "union") || !strings.Contains(out.String(), "parent_errors") {
 			t.Fatalf("%s: %v\n%s\n%s", mode, err, report.String(), out.String())
 		}
-		budget := map[string]string{"independent": "79.98%", "measured": "60.00%"}[mode]
+		budget := "70.00%"
 		joint, _, ok := strings.Cut(report.String(), "checkout / availability:")
 		if !ok || !strings.Contains(joint, budget) {
 			t.Fatalf("missing joint budget %s: %s", budget, report.String())

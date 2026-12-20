@@ -27,14 +27,14 @@ func TestWalkForwardAndHybridSelection(t *testing.T) {
 		validation Validation
 		want       float64
 	}{
-		{"validated", v, 99.5},
-		{"insufficient", Validation{Folds: 2, BaselineCRPS: 1}, 99.9},
-		{"tie", Validation{Folds: 3}, 99.9},
-		{"worse", Validation{Folds: 3, ModelCRPS: 1}, 99.9},
+		{"validated", v, 99.89},
+		{"insufficient", Validation{Folds: 2, BaselineCRPS: 1}, 99.922666},
+		{"tie", Validation{Folds: 3}, 99.922666},
+		{"worse", Validation{Folds: 3, ModelCRPS: 1}, 99.922666},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r, err := Evaluate(days, 0.95)
-			if err != nil || r.Recommended != 99.9 {
+			if err != nil || r.Recommended != 99.922666 {
 				t.Fatal(r, err)
 			}
 			err = r.ApplyForecast([]float64{0.0009, 0.0011}, tt.validation, 0.95)
@@ -44,7 +44,7 @@ func TestWalkForwardAndHybridSelection(t *testing.T) {
 		})
 	}
 	r, _ := Evaluate(days, 0.95)
-	if err := r.ApplyForecast([]float64{0.2}, v, 0.95); err == nil || r.Recommended != 0 {
+	if err := r.ApplyForecast([]float64{1}, v, 0.95); err == nil || r.Recommended != 0 {
 		t.Fatal("must not export a failing objective")
 	}
 }

@@ -1,0 +1,20 @@
+service: notification-service
+prometheus:
+  url: http://127.0.0.1:8428
+slis:
+  - name: availability
+    description: HTTP responses without a 5xx status
+    events:
+      error_query: |
+        sum(rate(http_requests_total{service_name="notification-service",http_response_status_code=~"5.."}[{{.window}}]))
+      total_query: |
+        sum(rate(http_requests_total{service_name="notification-service"}[{{.window}}]))
+  - name: latency
+    description: HTTP requests completed within 500 ms
+    events:
+      error_query: |
+        sum(rate(http_server_request_duration_seconds_count{service_name="notification-service"}[{{.window}}]))
+        -
+        sum(rate(http_server_request_duration_seconds_bucket{service_name="notification-service",le="0.5"}[{{.window}}]))
+      total_query: |
+        sum(rate(http_server_request_duration_seconds_count{service_name="notification-service"}[{{.window}}]))

@@ -168,7 +168,7 @@ func (a analysisSettings) analyze(ctx context.Context, c config.Service, caps ma
 		}
 		if limit, ok := caps[s.Name]; ok && err == nil {
 			base := result.Recommended
-			result.Recommended = min(base, limit)
+			result.Cap(limit)
 			fmt.Fprintf(report, "%s: standalone %g%% | hard dependency policy cap %g%% | final %g%%\n", s.Name, base, limit, result.Recommended)
 		}
 		if err == nil || result.Recommended == 0 {

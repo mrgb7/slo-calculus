@@ -89,7 +89,8 @@ func TestRollingPolicyReference(t *testing.T) {
 		}
 	}
 	r, err := Evaluate(Daily(raw), .95)
-	if err != nil || r.Windows != 61 || r.Recommended != 99.5 {
+	// All 30 incident windows must fit the budget to reach 95% attainment.
+	if err != nil || r.Windows != 61 || r.Recommended != 99.894666 {
 		t.Fatal(r, err)
 	}
 	for _, c := range r.Candidates {

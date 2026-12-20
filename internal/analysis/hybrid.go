@@ -72,8 +72,7 @@ func crps(paths []float64, actual float64) float64 {
 	return score / n
 }
 
-// ApplyForecast can only tighten eligibility. Candidates are ordered by
-// objective and the historical constraints become stricter as objectives rise.
+// ApplyForecast requires enough budget for the validated forecast as well.
 func (r *Result) ApplyForecast(paths []float64, validation Validation, threshold float64) error {
 	if len(paths) == 0 {
 		return fmt.Errorf("empty forecast")
@@ -82,13 +81,7 @@ func (r *Result) ApplyForecast(paths []float64, validation Validation, threshold
 	if validation.FallbackReason() != "" {
 		return nil
 	}
-	historical := r.Recommended
-	r.Recommended = 0
-	for _, c := range r.Candidates {
-		if c.Objective <= historical && c.ScenarioPass >= threshold {
-			r.Recommended = c.Objective
-		}
-	}
+	r.Cap(objectiveForBudget(attainmentBudget(paths, threshold)))
 	if r.Recommended == 0 {
 		return fmt.Errorf("no historically eligible objective meets the %g%% forecast requirement", threshold*100)
 	}
